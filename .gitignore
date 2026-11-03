@@ -1,0 +1,7 @@
+.build/
+Sumbul.app/
+*.dmg
+*.zip
+.DS_Store
+xcuserdata/
+.swiftpm/
