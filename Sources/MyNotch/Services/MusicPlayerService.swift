@@ -85,6 +85,22 @@ public final class MusicPlayerService: ObservableObject {
     @Published public private(set) var isLoadingLyrics: Bool = false
     @Published public private(set) var currentLyricIndex: Int = 0
 
+    /// Online lyrics send the song title and artist to third-party providers, so the user can turn them off
+    @Published public var onlineLyricsEnabled: Bool = UserDefaults.standard.object(forKey: "MyNotch.onlineLyricsEnabled") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(onlineLyricsEnabled, forKey: "MyNotch.onlineLyricsEnabled")
+            if onlineLyricsEnabled {
+                reloadLyrics()
+            } else {
+                lastLyricsKey = ""
+                lyricsCache.removeAll(keepingCapacity: false)
+                lyrics = []
+                isLoadingLyrics = false
+                refreshState()
+            }
+        }
+    }
+
     @Published public var volume: Float = 0.7 {
         didSet {
             applyVolume()
@@ -124,7 +140,8 @@ public final class MusicPlayerService: ObservableObject {
 
     private var lastLyricsKey: String = ""
     private var lyricsCache: [String: [LyricLine]] = [:]
-    private var compiledScripts: [String: NSAppleScript] = [:]
+    private let scriptRunner = AppleScriptRunner()
+    private var isPlayerQueryInFlight = false
 
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
@@ -175,7 +192,7 @@ public final class MusicPlayerService: ObservableObject {
             lyrics.removeAll(keepingCapacity: false)
             lyricsCache.removeAll(keepingCapacity: false)
             lastLyricsKey = ""
-            compiledScripts.removeAll(keepingCapacity: false)
+            scriptRunner.purgeCache()
             return
         }
 
@@ -423,22 +440,36 @@ public final class MusicPlayerService: ObservableObject {
     public func refreshState() {
         let resolved = resolveTargetSource()
         switch resolved {
-        case .spotify:
-            if querySpotify() {
-                updateCurrentLyricIndex()
-                return
-            }
-            fallbackToBuiltInTick()
-        case .appleMusic:
-            if queryAppleMusic() {
-                updateCurrentLyricIndex()
-                return
-            }
-            fallbackToBuiltInTick()
+        case .spotify, .appleMusic:
+            queryPlayer(resolved)
         case .builtIn, .auto:
             fallbackToBuiltInTick()
+            updateCurrentLyricIndex()
         }
-        updateCurrentLyricIndex()
+    }
+
+    /// Asks the player off the main thread; while one answer is pending, further poll ticks are skipped
+    /// so a slow or hung player cannot pile up requests
+    private func queryPlayer(_ source: MusicSource) {
+        guard !isPlayerQueryInFlight else { return }
+        isPlayerQueryInFlight = true
+        let script = source == .spotify ? Self.spotifyStateScript : Self.appleMusicStateScript
+        Task {
+            let output = await scriptRunner.run(script)
+            isPlayerQueryInFlight = false
+            // The source may have changed while the player was answering
+            guard resolveTargetSource() == source else { return }
+            let applied: Bool
+            if let text = output?.string, text != "STOPPED" {
+                applied = source == .spotify ? applySpotifyState(text) : applyAppleMusicState(text)
+            } else {
+                applied = false
+            }
+            if !applied {
+                fallbackToBuiltInTick()
+            }
+            updateCurrentLyricIndex()
+        }
     }
 
     /// Runs every poll tick, so each value is written only when it changed: a @Published write
@@ -580,9 +611,7 @@ public final class MusicPlayerService: ObservableObject {
         return Double(cleaned)
     }
 
-    private func querySpotify() -> Bool {
-        guard isAppRunning(bundleID: "com.spotify.client") else { return false }
-        let script = """
+    private static let spotifyStateScript = """
         tell application "Spotify"
             if player state is stopped then
                 return "STOPPED"
@@ -597,7 +626,8 @@ public final class MusicPlayerService: ObservableObject {
             return pState & "||" & tName & "||" & tArtist & "||" & tAlbum & "||" & tDur & "||" & tPos & "||" & tArt
         end tell
         """
-        guard let output = runAppleScript(script), output != "STOPPED" else { return false }
+
+    private func applySpotifyState(_ output: String) -> Bool {
         let parts = output.components(separatedBy: "||")
         guard parts.count >= 6 else { return false }
         stopSynthEngine()
@@ -676,9 +706,7 @@ public final class MusicPlayerService: ObservableObject {
         }
     }
 
-    private func queryAppleMusic() -> Bool {
-        guard isAppRunning(bundleID: "com.apple.Music") else { return false }
-        let script = """
+    private static let appleMusicStateScript = """
         tell application "Music"
             if player state is stopped then
                 return "STOPPED"
@@ -692,7 +720,8 @@ public final class MusicPlayerService: ObservableObject {
             return pState & "||" & tName & "||" & tArtist & "||" & tAlbum & "||" & tDur & "||" & tPos
         end tell
         """
-        guard let output = runAppleScript(script), output != "STOPPED" else { return false }
+
+    private func applyAppleMusicState(_ output: String) -> Bool {
         let parts = output.components(separatedBy: "||")
         guard parts.count >= 6 else { return false }
         stopSynthEngine()
@@ -728,16 +757,15 @@ public final class MusicPlayerService: ObservableObject {
             end if
         end tell
         """
-        guard let descriptor = executeCompiledScript(artScript) else {
-            artworkImage = nil
-            return
-        }
-        let data = descriptor.data
-        if !data.isEmpty, let compactImg = Self.downsampledArtwork(from: data) {
-            cacheArtwork(compactImg, forKey: key)
+        Task {
+            let data = await scriptRunner.run(artScript)?.data ?? Data()
+            let compactImg = data.isEmpty ? nil : Self.downsampledArtwork(from: data)
+            if let compactImg {
+                cacheArtwork(compactImg, forKey: key)
+            }
+            // A newer track may have started while the artwork was loading
+            guard lastArtworkKey == key else { return }
             artworkImage = compactImg
-        } else {
-            artworkImage = nil
         }
     }
 
@@ -752,6 +780,11 @@ public final class MusicPlayerService: ObservableObject {
     private func fetchLyricsIfNeeded(title: String, artist: String, album: String, duration: Double) {
         // Only fetch or hold synced lyrics in RAM when the Music tab is actively selected
         guard isModuleEnabled && isMusicTabActive else { return }
+        guard onlineLyricsEnabled else {
+            if !lyrics.isEmpty { lyrics = [] }
+            if isLoadingLyrics { isLoadingLyrics = false }
+            return
+        }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTitle.isEmpty else { return }
@@ -1018,12 +1051,48 @@ public final class MusicPlayerService: ObservableObject {
         return result
     }
 
-    private func executeCompiledScript(_ source: String) -> NSAppleEventDescriptor? {
+    /// Player commands are fire-and-forget; the state refresh that follows runs after them on the same queue
+    private func runAppleScript(_ source: String) {
+        Task {
+            _ = await scriptRunner.run(source)
+        }
+    }
+}
+
+/// Runs AppleScript on one background queue: Music or Spotify can take seconds to answer (or hang), and that
+/// must never stall the notch UI. NSAppleScript is not thread-safe, so every use stays on this queue.
+private final class AppleScriptRunner: @unchecked Sendable {
+    struct Output: Sendable {
+        let string: String?
+        let data: Data
+    }
+
+    /// Caps how long one Apple Event waits for a reply (the system default is two minutes)
+    private let replyTimeoutSeconds = 5
+    private let queue = DispatchQueue(label: "Sumbul.AppleScript", qos: .userInitiated)
+    private var compiledScripts: [String: NSAppleScript] = [:]
+
+    func run(_ source: String) async -> Output? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume(returning: self.execute(source))
+            }
+        }
+    }
+
+    func purgeCache() {
+        queue.async {
+            self.compiledScripts.removeAll(keepingCapacity: false)
+        }
+    }
+
+    private func execute(_ source: String) -> Output? {
         let script: NSAppleScript
         if let cached = compiledScripts[source] {
             script = cached
         } else {
-            guard let created = NSAppleScript(source: source) else { return nil }
+            let bounded = "with timeout of \(replyTimeoutSeconds) seconds\n\(source)\nend timeout"
+            guard let created = NSAppleScript(source: bounded) else { return nil }
             var compileErr: NSDictionary?
             created.compileAndReturnError(&compileErr)
             if compiledScripts.count >= 16 {
@@ -1035,11 +1104,6 @@ public final class MusicPlayerService: ObservableObject {
         var error: NSDictionary?
         let descriptor = script.executeAndReturnError(&error)
         if error != nil { return nil }
-        return descriptor
-    }
-
-    @discardableResult
-    private func runAppleScript(_ source: String) -> String? {
-        executeCompiledScript(source)?.stringValue
+        return Output(string: descriptor.stringValue, data: descriptor.data)
     }
 }

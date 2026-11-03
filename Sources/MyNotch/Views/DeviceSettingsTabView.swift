@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct DeviceSettingsTabView: View {
     @ObservedObject var device = DeviceNotchManager.shared
+    @ObservedObject var music = MusicPlayerService.shared
     private let tabGridColumns = Array(repeating: GridItem(.flexible(), spacing: 4), count: 4)
 
     // Options sit on the glass: inactive ones are graphite, the active one is cream
@@ -135,7 +136,42 @@ public struct DeviceSettingsTabView: View {
                     }
                 }
 
-                // 4. Bottom Row: Hover Zone Below Notch + Quit
+                // 4. Online Lyrics: the song title and artist leave the Mac, so the user decides
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("ONLINE LYRICS")
+                            .font(NotchFont.pixel(9, weight: 700))
+                            .foregroundStyle(idle.label)
+                            .tracking(0.5)
+                        Spacer()
+                        let enabled = music.onlineLyricsEnabled
+                        let style = enabled ? active : idle
+                        Button {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                music.onlineLyricsEnabled.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: enabled ? "checkmark.circle.fill" : "text.quote")
+                                    .font(.system(size: 8.5, weight: .medium))
+                                Text(enabled ? "On" : "Off")
+                                    .font(.system(size: 8.5, weight: enabled ? .medium : .regular))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(enabled ? style.foreground : style.foregroundMuted)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .notchCard(style, cornerRadius: 7, edge: 1.5)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text("Sends the song title and artist to LRCLIB, NetEase and LRC.cx to find lyrics")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(idle.foregroundMuted)
+                }
+
+                // 5. Bottom Row: Hover Zone Below Notch + Quit
                 HStack(spacing: 8) {
                     Text("Hover Trigger Below Notch: \(Int(device.hoverTriggerBelowNotch))pt")
                         .font(.system(size: 9.5, design: .monospaced))

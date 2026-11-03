@@ -210,7 +210,7 @@ public struct MusicTabView: View {
                         .foregroundStyle(style.foregroundMuted)
                 }
             } else if music.lyrics.isEmpty {
-                Text("No lyrics available")
+                Text(music.onlineLyricsEnabled ? "No lyrics available" : "Online lyrics are off in Settings")
                     .font(.system(size: 10.5))
                     .foregroundStyle(style.foregroundMuted)
             } else {

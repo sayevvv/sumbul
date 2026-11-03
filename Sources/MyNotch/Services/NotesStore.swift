@@ -19,12 +19,14 @@ public final class NotesStore {
 
     private init() {}
 
-    public var fileURL: URL {
+    public static var supportDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return base
-            .appendingPathComponent("MyNotch", isDirectory: true)
-            .appendingPathComponent("notes.json")
+        return base.appendingPathComponent("Sumbul", isDirectory: true)
+    }
+
+    public var fileURL: URL {
+        Self.supportDirectory.appendingPathComponent("notes.json")
     }
 
     /// Returns the stored notes, or nil when nothing usable exists yet

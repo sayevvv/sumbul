@@ -3,6 +3,7 @@ set -euo pipefail
 
 APP_NAME="MyNotch"          # SwiftPM product name
 DISPLAY_NAME="Sumbul"       # name shown in Finder, Dock and the menu bar
+BUNDLE_ID="com.limraymond.sumbul"
 BUNDLE_DIR="${DISPLAY_NAME}.app"
 CONTENTS_DIR="${BUNDLE_DIR}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -36,7 +37,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
     <key>CFBundleIconFile</key>
     <string>Sumbul</string>
     <key>CFBundleIdentifier</key>
-    <string>com.local.mynotch</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -67,15 +68,22 @@ EOF
 
 # Ad-hoc signatures change on every build, so macOS drops Accessibility/Input access each time.
 # A fixed signing certificate (default name "Sumbul Dev") keeps those grants across rebuilds.
+# For public releases set SUMBUL_SIGN_IDENTITY to your "Developer ID Application: …" identity, then run ./notarize.sh.
+# Hardened runtime is always on so local builds behave like the notarized release (entitlements included).
 SIGN_IDENTITY="${SUMBUL_SIGN_IDENTITY:-Sumbul Dev}"
+SIGN_FLAGS=(--force --options runtime --entitlements "Sumbul.entitlements")
+if [[ "${SIGN_IDENTITY}" == "Developer ID Application"* ]]; then
+    SIGN_FLAGS+=(--timestamp)
+fi
 if security find-certificate -c "${SIGN_IDENTITY}" >/dev/null 2>&1; then
-    codesign --force --deep --sign "${SIGN_IDENTITY}" "${BUNDLE_DIR}"
+    codesign "${SIGN_FLAGS[@]}" --sign "${SIGN_IDENTITY}" "${BUNDLE_DIR}"
     echo "🔏 Signed with \"${SIGN_IDENTITY}\""
 else
-    codesign --force --deep --sign - "${BUNDLE_DIR}" 2>/dev/null || true
+    codesign "${SIGN_FLAGS[@]}" --sign - "${BUNDLE_DIR}"
     echo "⚠️  Ad-hoc signed: Accessibility permission must be re-granted after each build."
     echo "   Create a self-signed Code Signing certificate named \"${SIGN_IDENTITY}\" in Keychain Access to keep it."
 fi
+codesign --verify --strict "${BUNDLE_DIR}"
 
 echo "✅ Successfully built ${BUNDLE_DIR}!"
 echo "👉 Run with: open ${BUNDLE_DIR}"
