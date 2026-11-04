@@ -20,7 +20,8 @@ fi
 ./build-app.sh
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Sumbul.app/Contents/Info.plist)"
-DMG="Sumbul-${VERSION}.dmg"
+# A fixed name keeps the README link (releases/latest/download/Sumbul.dmg) valid for every release
+DMG="Sumbul.dmg"
 STAGING="$(mktemp -d)"
 trap 'rm -rf "${STAGING}"' EXIT
 
