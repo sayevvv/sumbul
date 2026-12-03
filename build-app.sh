@@ -66,7 +66,7 @@ cat > "${CONTENTS_DIR}/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc signatures change on every build, so macOS drops Accessibility/Input access each time.
+# Ad-hoc signatures change on every build, so macOS drops Calendar/Automation grants each time.
 # A fixed signing certificate (default name "Sumbul Dev") keeps those grants across rebuilds.
 # For public releases set SUMBUL_SIGN_IDENTITY to your "Developer ID Application: …" identity, then run ./notarize.sh.
 # Hardened runtime is always on so local builds behave like the notarized release (entitlements included).
@@ -80,8 +80,8 @@ if security find-certificate -c "${SIGN_IDENTITY}" >/dev/null 2>&1; then
     echo "🔏 Signed with \"${SIGN_IDENTITY}\""
 else
     codesign "${SIGN_FLAGS[@]}" --sign - "${BUNDLE_DIR}"
-    echo "⚠️  Ad-hoc signed: Accessibility permission must be re-granted after each build."
-    echo "   Create a self-signed Code Signing certificate named \"${SIGN_IDENTITY}\" in Keychain Access to keep it."
+    echo "⚠️  Ad-hoc signed: macOS permissions may need to be re-granted after each build."
+    echo "   Create a self-signed Code Signing certificate named \"${SIGN_IDENTITY}\" in Keychain Access to keep them."
 fi
 codesign --verify --strict "${BUNDLE_DIR}"
 

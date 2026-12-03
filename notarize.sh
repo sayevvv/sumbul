@@ -23,20 +23,35 @@ VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Sumbul
 # A fixed name keeps the README link (releases/latest/download/Sumbul.dmg) valid for every release
 DMG="Sumbul.dmg"
 STAGING="$(mktemp -d)"
+APP_ZIP="${STAGING}/Sumbul-app.zip"
+DMG_ROOT="${STAGING}/dmg-root"
 trap 'rm -rf "${STAGING}"' EXIT
 
-echo "💿 Creating ${DMG}..."
-cp -R Sumbul.app "${STAGING}/"
-ln -s /Applications "${STAGING}/Applications"
+echo "📦 Archiving Sumbul.app (${VERSION}) for notarization..."
+ditto -c -k --keepParent Sumbul.app "${APP_ZIP}"
+
+echo "📤 Submitting Sumbul.app to Apple notary service (this can take a few minutes)..."
+xcrun notarytool submit "${APP_ZIP}" --keychain-profile "${NOTARY_PROFILE}" --wait
+
+echo "📎 Stapling ticket directly to Sumbul.app (required for offline Gatekeeper validation)..."
+xcrun stapler staple Sumbul.app
+xcrun stapler validate Sumbul.app
+spctl --assess --type execute -vv Sumbul.app
+
+echo "💿 Creating ${DMG} with stapled Sumbul.app..."
+mkdir -p "${DMG_ROOT}"
+ditto Sumbul.app "${DMG_ROOT}/Sumbul.app"
+ln -s /Applications "${DMG_ROOT}/Applications"
 rm -f "${DMG}"
-hdiutil create -volname "Sumbul" -srcfolder "${STAGING}" -ov -format UDZO "${DMG}" >/dev/null
+hdiutil create -volname "Sumbul" -srcfolder "${DMG_ROOT}" -ov -format UDZO "${DMG}" >/dev/null
 codesign --force --timestamp --sign "${SUMBUL_SIGN_IDENTITY}" "${DMG}"
 
-echo "📤 Submitting to Apple notary service (this can take a few minutes)..."
+echo "📤 Submitting ${DMG} to Apple notary service..."
 xcrun notarytool submit "${DMG}" --keychain-profile "${NOTARY_PROFILE}" --wait
 
-echo "📎 Stapling ticket..."
+echo "📎 Stapling ticket to ${DMG}..."
 xcrun stapler staple "${DMG}"
+xcrun stapler validate "${DMG}"
 
 spctl --assess --type open --context context:primary-signature -vv "${DMG}"
-echo "✅ ${DMG} is signed, notarized and ready to distribute."
+echo "✅ Sumbul.app and ${DMG} are signed, notarized, stapled, and ready to distribute."
