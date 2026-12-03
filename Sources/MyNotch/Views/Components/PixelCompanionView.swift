@@ -31,7 +31,6 @@ public struct PixelCompanionView: View {
 
     @State private var isBlinking = false
     @State private var earTwitch = false
-    @State private var blinkTimer: Timer?
 
     private static let canvas = CGSize(width: 244, height: 225)
 
@@ -73,10 +72,23 @@ public struct PixelCompanionView: View {
         }
         .aspectRatio(Self.canvas.width / Self.canvas.height, contentMode: .fit)
         .animation(.interactiveSpring(response: 0.14, dampingFraction: 0.75), value: look)
-        .onAppear { startPeriodicBlink() }
-        .onDisappear {
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(3400))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: 0.07)) {
+                    isBlinking = true
+                }
+                if Int.random(in: 0..<3) == 0 {
+                    withAnimation(.easeOut(duration: 0.10)) { earTwitch = true }
+                }
+                try? await Task.sleep(for: .milliseconds(110))
+                guard !Task.isCancelled else { break }
+                withAnimation(.easeInOut(duration: 0.09)) {
+                    isBlinking = false
+                }
+                withAnimation(.easeIn(duration: 0.14)) { earTwitch = false }
+            }
         }
     }
 
@@ -95,45 +107,6 @@ public struct PixelCompanionView: View {
                 )
         }
     }
-
-    private func startPeriodicBlink() {
-        blinkTimer?.invalidate()
-        blinkTimer = Timer.scheduledTimer(withTimeInterval: 3.4, repeats: true) { _ in
-            Task { @MainActor in
-                withAnimation(.easeInOut(duration: 0.07)) {
-                    isBlinking = true
-                }
-                if Int.random(in: 0..<3) == 0 {
-                    withAnimation(.easeOut(duration: 0.10)) { earTwitch = true }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.11) {
-                    withAnimation(.easeInOut(duration: 0.09)) {
-                        isBlinking = false
-                    }
-                    withAnimation(.easeIn(duration: 0.14)) { earTwitch = false }
-                }
-            }
-        }
-    }
-}
-
-/// Cat at a laptop. `frame` indexes the 4 typing poses (`type_0`…`type_3`); each key press steps to the next one.
-public struct TypingCompanionView: View {
-    var frame: Int
-
-    public init(frame: Int) {
-        self.frame = frame
-    }
-
-    public var body: some View {
-        let index = ((frame % NotchViewModel.typeFrameCount) + NotchViewModel.typeFrameCount) % NotchViewModel.typeFrameCount
-        if let image = CompanionSprites.image("type_\(index)") {
-            Image(nsImage: image)
-                .interpolation(.none)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-        }
-    }
 }
 
 /// Full-body walking cat. `frame` indexes the 6-frame walk cycle (`walk_0`…`walk_5`); frame 0 is the standing pose.
@@ -149,7 +122,9 @@ public struct WalkingCompanionView: View {
     }
 
     public var body: some View {
-        let index = ((frame % NotchViewModel.walkFrameCount) + NotchViewModel.walkFrameCount) % NotchViewModel.walkFrameCount
+        let index = isWalking
+            ? ((frame % NotchViewModel.walkFrameCount) + NotchViewModel.walkFrameCount) % NotchViewModel.walkFrameCount
+            : 0
         ZStack {
             if let image = CompanionSprites.image("walk_\(index)") {
                 Image(nsImage: image)
@@ -157,8 +132,6 @@ public struct WalkingCompanionView: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .scaleEffect(x: facingRight ? 1 : -1, y: 1)
-                    // The registered frames keep the head still, so add a small step bounce
-                    .offset(y: isWalking && index % 2 == 1 ? -1.5 : 0)
             }
         }
     }
