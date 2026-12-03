@@ -68,7 +68,7 @@ public final class TimerStopwatchService: ObservableObject {
         if isTimerRunning {
             return Self.formatShortTime(timerRemainingSeconds)
         } else if isStopwatchRunning {
-            return Self.formatShortTime(stopwatchElapsed)
+            return Self.formatElapsedShortTime(stopwatchElapsed)
         }
         return nil
     }
@@ -189,6 +189,10 @@ public final class TimerStopwatchService: ObservableObject {
         updateTickTimerState()
     }
 
+    public nonisolated static func shouldPlayCompletionSound(hapticsAndSoundEnabled: Bool) -> Bool {
+        hapticsAndSoundEnabled
+    }
+
     // MARK: - Tick
 
     private func onTick() {
@@ -199,7 +203,9 @@ public final class TimerStopwatchService: ObservableObject {
                 isTimerRunning = false
                 timerTargetEndDate = nil
                 didTimerJustFinish = true
-                NSSound(named: NSSound.Name("Glass"))?.play()
+                if Self.shouldPlayCompletionSound(hapticsAndSoundEnabled: FileConverterSettings.shared.hapticsAndSoundEnabled) {
+                    NSSound(named: NSSound.Name("Glass"))?.play()
+                }
                 updateTickTimerState()
             } else if abs(timerRemainingSeconds - remaining) >= 0.2 {
                 timerRemainingSeconds = remaining
@@ -213,6 +219,13 @@ public final class TimerStopwatchService: ObservableObject {
 
     public static func formatShortTime(_ interval: TimeInterval) -> String {
         let total = Int(ceil(max(0, interval)))
+        let mins = total / 60
+        let secs = total % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    public static func formatElapsedShortTime(_ interval: TimeInterval) -> String {
+        let total = Int(floor(max(0, interval)))
         let mins = total / 60
         let secs = total % 60
         return String(format: "%02d:%02d", mins, secs)

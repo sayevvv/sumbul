@@ -29,13 +29,19 @@ public final class FloatingNotesController: NSObject, NSWindowDelegate {
 
     // MARK: - Lifecycle
 
-    /// Opens a window for every note that was floating when the app last ran
-    public func restoreAll() {
+    /// Binds observers unconditionally so enabling Notes later in Settings immediately supports sticky notes,
+    /// and restores any previously floating notes when Notes is enabled.
+    public func start() {
         bindIfNeeded()
         isModuleEnabled = DeviceNotchManager.shared.isTabEnabled(.notes)
         guard isModuleEnabled else { return }
         NotesService.shared.ensureLoaded()
         reconcile(with: NotesService.shared.notes)
+    }
+
+    /// Opens a window for every note that was floating when the app last ran
+    public func restoreAll() {
+        start()
     }
 
     /// Writes every window's current frame to the service; used right before quitting
@@ -79,6 +85,31 @@ public final class FloatingNotesController: NSObject, NSWindowDelegate {
                 NotesStore.shared.flush()
             }
             .store(in: &cancellables)
+
+        DeviceNotchManager.shared.$hideFromScreenRecording
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.applyPrivacyPoliciesToAllPanels()
+            }
+            .store(in: &cancellables)
+
+        DeviceNotchManager.shared.$hideInFullscreen
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.applyPrivacyPoliciesToAllPanels()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func applyPrivacyPoliciesToAllPanels() {
+        let sharing = DeviceNotchManager.shared.windowSharingType
+        for (id, panel) in panels {
+            panel.sharingType = sharing
+            if let note = NotesService.shared.notes.first(where: { $0.id == id }),
+               let state = note.floating {
+                applyLevel(to: panel, alwaysOnTop: state.isAlwaysOnTop)
+            }
+        }
     }
 
     private func reconcile(with notes: [NoteItem]) {
@@ -123,6 +154,7 @@ public final class FloatingNotesController: NSObject, NSWindowDelegate {
         panel.becomesKeyOnlyIfNeeded = false
         panel.minSize = minSize
         panel.delegate = self
+        panel.sharingType = DeviceNotchManager.shared.windowSharingType
         applyLevel(to: panel, alwaysOnTop: state.isAlwaysOnTop)
 
         let host = NSHostingView(rootView: FloatingNoteView(noteID: note.id))
@@ -154,7 +186,9 @@ public final class FloatingNotesController: NSObject, NSWindowDelegate {
     private func applyLevel(to panel: NSPanel, alwaysOnTop: Bool) {
         if alwaysOnTop {
             panel.level = .floating
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            panel.collectionBehavior = DeviceNotchManager.shared.hideInFullscreen
+                ? [.canJoinAllSpaces]
+                : [.canJoinAllSpaces, .fullScreenAuxiliary]
         } else {
             panel.level = .normal
             panel.collectionBehavior = [.managed]

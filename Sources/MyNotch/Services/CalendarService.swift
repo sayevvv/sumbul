@@ -48,19 +48,37 @@ public final class CalendarService: ObservableObject {
     }
     @Published public var selectedDate: Date = Date()
     @Published public private(set) var localEvents: [NotchCalendarEvent] = [] {
-        didSet { rebuildCachedMonthGrid() }
+        didSet {
+            rebuildCachedAllEvents()
+            rebuildCachedMonthGrid()
+        }
     }
     @Published public private(set) var systemEvents: [NotchCalendarEvent] = [] {
-        didSet { rebuildCachedMonthGrid() }
+        didSet {
+            rebuildCachedAllEvents()
+            rebuildCachedMonthGrid()
+        }
     }
     @Published public private(set) var calendarAccessGranted: Bool = false
+    @Published public private(set) var authorizationStatus: EKAuthorizationStatus = EKEventStore.authorizationStatus(for: .event)
     @Published public private(set) var cachedMonthGrid: [CalendarDayCell] = []
+    private var cachedAllEvents: [NotchCalendarEvent] = []
 
     private let eventStore = EKEventStore()
     private let calendar = Calendar.current
     private let storageURL: URL
     private var isModuleEnabled: Bool = true
     private var isCalendarTabActive: Bool = false
+    private var isRequestingAccess: Bool = false
+
+    /// Single-letter weekday headers rotated to match `calendar.firstWeekday` so column labels
+    /// always align with `dateInterval(of: .weekOfMonth, for:)`.
+    public static func orderedWeekdaySymbols(for calendar: Calendar = .current) -> [String] {
+        let symbols = calendar.veryShortWeekdaySymbols
+        guard !symbols.isEmpty else { return ["S", "M", "T", "W", "T", "F", "S"] }
+        let startIdx = max(0, min(symbols.count - 1, calendar.firstWeekday - 1))
+        return Array(symbols[startIdx...] + symbols[..<startIdx])
+    }
 
     // Shared static formatters to eliminate repeated ICU DateFormatter allocations
     private static let monthYearFormatter: DateFormatter = {
@@ -99,6 +117,12 @@ public final class CalendarService: ObservableObject {
         return f
     }()
 
+    private static let hourFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:00"
+        return f
+    }()
+
     private init() {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let dir = home.appendingPathComponent(".mynotch", isDirectory: true)
@@ -123,7 +147,7 @@ public final class CalendarService: ObservableObject {
         if localEvents.isEmpty {
             loadLocalEvents()
         }
-        requestAndFetchSystemEvents()
+        fetchSystemEventsIfAuthorized()
         rebuildCachedMonthGrid()
     }
 
@@ -155,7 +179,7 @@ public final class CalendarService: ObservableObject {
     public func stepMonth(by delta: Int) {
         if let next = calendar.date(byAdding: .month, value: delta, to: displayedMonth) {
             displayedMonth = next
-            requestAndFetchSystemEvents()
+            fetchSystemEventsIfAuthorized()
         }
     }
 
@@ -163,13 +187,17 @@ public final class CalendarService: ObservableObject {
         let now = Date()
         displayedMonth = now
         selectedDate = now
-        requestAndFetchSystemEvents()
+        fetchSystemEventsIfAuthorized()
     }
 
     // MARK: - Events Query
 
     public var allEvents: [NotchCalendarEvent] {
-        (systemEvents + localEvents).sorted { a, b in
+        cachedAllEvents
+    }
+
+    private func rebuildCachedAllEvents() {
+        cachedAllEvents = (systemEvents + localEvents).sorted { a, b in
             if calendar.isDate(a.startDate, inSameDayAs: b.startDate) {
                 return a.timeText < b.timeText
             }
@@ -271,14 +299,12 @@ public final class CalendarService: ObservableObject {
             return
         }
 
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:00"
         let nextHour = calendar.date(byAdding: .hour, value: 1, to: Date()) ?? Date()
         self.localEvents = [
             NotchCalendarEvent(
                 title: "Daily Focus Session",
                 startDate: Date(),
-                timeText: fmt.string(from: nextHour),
+                timeText: Self.hourFormatter.string(from: nextHour),
                 isAllDay: false,
                 isCompleted: false,
                 isSystemEvent: false
@@ -295,23 +321,50 @@ public final class CalendarService: ObservableObject {
 
     // MARK: - Apple Calendar (EventKit) Integration
 
-    public func requestAndFetchSystemEvents() {
+    /// Policy helper: passive tab open / month navigation must NEVER trigger an unexpected macOS permission dialog.
+    public nonisolated static func shouldAutoPromptOnTabActivation(status: EKAuthorizationStatus) -> Bool {
+        false
+    }
+
+    /// Explicitly requests macOS Calendar access (triggered ONLY by user tap in Calendar tab, Onboarding, or Settings).
+    public func requestAccessIfNeeded() async -> Bool {
         let status = EKEventStore.authorizationStatus(for: .event)
+        authorizationStatus = status
         switch status {
-        case .fullAccess, .authorized:
+        case .fullAccess:
+            calendarAccessGranted = true
+            if isModuleEnabled && isCalendarTabActive {
+                fetchSystemEventsFromStore()
+            }
+            return true
+        case .notDetermined:
+            guard !isRequestingAccess else { return calendarAccessGranted }
+            isRequestingAccess = true
+            defer { isRequestingAccess = false }
+            let granted = (try? await eventStore.requestFullAccessToEvents()) ?? false
+            authorizationStatus = EKEventStore.authorizationStatus(for: .event)
+            calendarAccessGranted = granted
+            if granted && isModuleEnabled && isCalendarTabActive {
+                fetchSystemEventsFromStore()
+            }
+            PermissionService.shared.refresh()
+            return granted
+        default:
+            calendarAccessGranted = false
+            return false
+        }
+    }
+
+    /// Reads Apple Calendar events ONLY if the user has already granted full access; never auto-prompts.
+    public func fetchSystemEventsIfAuthorized() {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if authorizationStatus != status {
+            authorizationStatus = status
+        }
+        if status == .fullAccess {
             calendarAccessGranted = true
             fetchSystemEventsFromStore()
-        case .notDetermined:
-            Task {
-                let granted = (try? await eventStore.requestFullAccessToEvents()) ?? false
-                await MainActor.run {
-                    self.calendarAccessGranted = granted
-                    if granted {
-                        self.fetchSystemEventsFromStore()
-                    }
-                }
-            }
-        default:
+        } else {
             calendarAccessGranted = false
         }
     }

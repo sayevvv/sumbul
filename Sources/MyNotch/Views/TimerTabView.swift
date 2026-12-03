@@ -85,6 +85,7 @@ public struct TimerTabView: View {
         return VStack(spacing: 10) {
             HStack(spacing: 14) {
                 NotchPixelClock(text: TimerStopwatchService.formatShortTime(timerService.timerRemainingSeconds), size: 40)
+                    .equatable()
                     .foregroundStyle(style.foreground)
 
                 Spacer()
@@ -129,6 +130,7 @@ public struct TimerTabView: View {
 
         return HStack(spacing: 10) {
             NotchPixelClock(text: TimerStopwatchService.formatStopwatchTime(timerService.stopwatchElapsed), size: 32)
+                .equatable()
                 .foregroundStyle(style.foreground)
 
             Spacer()
@@ -180,8 +182,9 @@ public struct TimerTabView: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(style.foreground)
                 .frame(width: 24, height: 24)
-                .background(Circle().fill(style.edge))
+                .background(style.edge, in: .circle)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Reset")
     }
 }

@@ -116,7 +116,7 @@ public struct NotchCardStyle {
 }
 
 /// Clock text in the pixel face, one fixed-width cell per digit so it does not jitter while it ticks
-public struct NotchPixelClock: View {
+public struct NotchPixelClock: View, Equatable {
     public let text: String
     public let size: CGFloat
 

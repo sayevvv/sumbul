@@ -43,10 +43,10 @@ public struct FloatingNoteView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // The note's tag color tints the glass behind the paper, never the paper itself
-            .background(
+            .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(note.noteColor.color.opacity(0.10))
-            )
+            }
             .notchSurface(
                 style: device.materialStyle,
                 cornerRadius: cornerRadius,
@@ -78,9 +78,10 @@ public struct FloatingNoteView: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(isOnTop ? pinnedStyle.foreground : chip.foregroundMuted)
                     .frame(width: 20, height: 20)
-                    .background(Circle().fill(isOnTop ? pinnedStyle.surface : chip.surface))
+                    .background(isOnTop ? pinnedStyle.surface : chip.surface, in: .circle)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(isOnTop ? "Disable always on top" : "Keep note always on top")
             .help(isOnTop ? "Always on top: on" : "Always on top: off")
 
             Button {
@@ -92,9 +93,10 @@ public struct FloatingNoteView: View {
                     .font(.system(size: 9.5, weight: .medium))
                     .foregroundStyle(chip.foreground)
                     .frame(width: 20, height: 20)
-                    .background(Circle().fill(chip.surface))
+                    .background(chip.surface, in: .circle)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Dock note back to notch")
             .help("Dock back to notch")
         }
         .padding(.horizontal, max(10, cornerRadius * 0.6))

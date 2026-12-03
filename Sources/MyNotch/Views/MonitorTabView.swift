@@ -19,7 +19,7 @@ public struct MonitorTabView: View {
             let colSpacing: CGFloat = 7
             let halfWidth = max(120, (geo.size.width - colSpacing) / 2.0)
 
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 7) {
                     // 1. Top Hardware & Power Telemetry Strip
                     topTelemetryHeaderStrip
@@ -47,6 +47,7 @@ public struct MonitorTabView: View {
                 }
                 .padding(.bottom, 4)
             }
+            .scrollIndicators(.hidden)
         }
     }
 
@@ -249,16 +250,15 @@ public struct MonitorTabView: View {
 
             HStack(alignment: .bottom, spacing: 4) {
                 ForEach(mon.coreLoads) { core in
+                    let clampedUsage = max(0.08, min(1.0, core.usage))
                     VStack(spacing: 2) {
-                        GeometryReader { barGeo in
-                            let h = max(2, barGeo.size.height * CGFloat(core.usage))
-                            ZStack(alignment: .bottom) {
-                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                    .fill(style.edge)
-                                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                    .fill(core.isEfficiency ? style.foreground.opacity(0.65) : style.label)
-                                    .frame(height: h)
-                            }
+                        Canvas { context, size in
+                            let bgRect = CGRect(origin: .zero, size: size)
+                            context.fill(Path(roundedRect: bgRect, cornerRadius: 2.5), with: .color(style.edge))
+                            let fillHeight = max(2, size.height * clampedUsage)
+                            let fgRect = CGRect(x: 0, y: size.height - fillHeight, width: size.width, height: fillHeight)
+                            let barColor = core.isEfficiency ? style.foreground.opacity(0.65) : style.label
+                            context.fill(Path(roundedRect: fgRect, cornerRadius: 2.5), with: .color(barColor))
                         }
                         .frame(height: 22)
 
@@ -278,20 +278,18 @@ public struct MonitorTabView: View {
     // MARK: - Reusable Subcomponents
 
     private func clusterMeterRow(label: String, ratio: Double, style: NotchCardStyle) -> some View {
-        HStack(spacing: 5) {
+        let clampedRatio = max(0, min(1, ratio))
+        return HStack(spacing: 5) {
             Text(label)
                 .font(.system(size: 7.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(style.foregroundMuted)
                 .frame(width: 30, alignment: .leading)
 
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(style.edge)
-                    Capsule()
-                        .fill(style.chip)
-                        .frame(width: max(2, geo.size.width * CGFloat(max(0, min(1, ratio)))))
-                }
+            Canvas { context, size in
+                let radius = size.height / 2
+                context.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: radius), with: .color(style.edge))
+                let fillWidth = max(2, size.width * clampedRatio)
+                context.fill(Path(roundedRect: CGRect(x: 0, y: 0, width: fillWidth, height: size.height), cornerRadius: radius), with: .color(style.chip))
             }
             .frame(height: 3.5)
 
@@ -303,32 +301,32 @@ public struct MonitorTabView: View {
     }
 }
 
-/// Vertical bar sparkline matching `macmon`, drawn in the color of the card it sits on
-private struct MacmonSparklineBarView: View {
+/// Vertical bar sparkline matching `macmon`, drawn in a single lightweight `Canvas` to eliminate
+/// per-bar SwiftUI view diffing and nested `GeometryReader` layout passes on every telemetry tick.
+private struct MacmonSparklineBarView: View, Equatable {
     let samples: [Double]
     let tint: Color
     private let maxCount = 22
 
     var body: some View {
-        GeometryReader { geo in
-            let padded: [Double] = {
-                if samples.count >= maxCount {
-                    return Array(samples.suffix(maxCount))
-                }
-                return Array(repeating: 0.0, count: maxCount - samples.count) + samples
-            }()
+        Canvas { context, size in
+            let spacing: CGFloat = 1.5
+            let totalSpacing = spacing * CGFloat(maxCount - 1)
+            let barWidth = max(1, (size.width - totalSpacing) / CGFloat(maxCount))
+            let tailCount = min(samples.count, maxCount)
+            let padCount = maxCount - tailCount
+            let startOffset = samples.count - tailCount
 
-            HStack(alignment: .bottom, spacing: 1.5) {
-                ForEach(Array(padded.enumerated()), id: \.offset) { idx, val in
-                    let clamped = max(0.04, min(1.0, val))
-                    let isLatest = idx == padded.count - 1
-                    RoundedRectangle(cornerRadius: 1.2, style: .continuous)
-                        .fill(tint.opacity(isLatest ? 1.0 : (0.30 + 0.55 * clamped)))
-                        .frame(height: max(2, geo.size.height * CGFloat(clamped)))
-                        .frame(maxWidth: .infinity)
-                }
+            for idx in 0..<maxCount {
+                let rawValue = idx < padCount ? 0.0 : samples[startOffset + (idx - padCount)]
+                let clamped = max(0.04, min(1.0, rawValue))
+                let isLatest = idx == maxCount - 1
+                let alpha = isLatest ? 1.0 : (0.30 + 0.55 * clamped)
+                let barHeight = max(2, size.height * CGFloat(clamped))
+                let x = CGFloat(idx) * (barWidth + spacing)
+                let rect = CGRect(x: x, y: size.height - barHeight, width: barWidth, height: barHeight)
+                context.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(tint.opacity(alpha)))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
     }
 }

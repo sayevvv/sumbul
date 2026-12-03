@@ -23,7 +23,7 @@ public struct NotchCardModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
-            .background(
+            .background {
                 ZStack {
                     if edgeDepth > 0 {
                         NotchCardEdge(cornerRadius: cornerRadius, depth: edgeDepth)
@@ -32,7 +32,7 @@ public struct NotchCardModifier: ViewModifier {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .fill(style.surface)
                 }
-            )
+            }
     }
 }
 

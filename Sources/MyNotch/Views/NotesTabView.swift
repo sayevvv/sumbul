@@ -4,6 +4,7 @@ public struct NotesTabView: View {
     @ObservedObject var notesService = NotesService.shared
     @State private var searchQuery: String = ""
     @State private var copied: Bool = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     // The editor is the cream note card of Home carried over; list rows and inputs sit on the glass as graphite
     private let paperStyle = NotchCardStyle.cream
@@ -48,6 +49,7 @@ public struct NotesTabView: View {
                                 .foregroundStyle(style.foregroundMuted)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear Search")
                     }
                 }
                 .padding(.horizontal, 6)
@@ -64,9 +66,10 @@ public struct NotesTabView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(NotchCardStyle.saffron.foreground)
                         .frame(width: 20, height: 20)
-                        .background(Circle().fill(NotchCardStyle.saffron.surface))
+                        .background(NotchCardStyle.saffron.surface, in: .circle)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("New Note")
                 .help("New Note")
             }
 
@@ -78,7 +81,7 @@ public struct NotesTabView: View {
                     .foregroundStyle(style.foregroundMuted)
                 Spacer()
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
+                ScrollView(.vertical) {
                     LazyVStack(spacing: 0) {
                         ForEach(visibleNotes) { note in
                             NoteSidebarRow(
@@ -89,6 +92,7 @@ public struct NotesTabView: View {
                     }
                     .padding(.bottom, 2)
                 }
+                .scrollIndicators(.hidden)
             }
         }
     }
@@ -180,7 +184,10 @@ public struct NotesTabView: View {
             toolbarButton(icon: copied ? "checkmark" : "doc.on.doc", help: "Copy Note") {
                 notesService.copyNoteToClipboard(id: note.id)
                 copied = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                copyFeedbackTask?.cancel()
+                copyFeedbackTask = Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
                     copied = false
                 }
             }
@@ -190,6 +197,10 @@ public struct NotesTabView: View {
                     notesService.deleteNote(id: note.id)
                 }
             }
+        }
+        .onDisappear {
+            copyFeedbackTask?.cancel()
+            copyFeedbackTask = nil
         }
     }
 
@@ -201,9 +212,10 @@ public struct NotesTabView: View {
                 .font(.system(size: 10))
                 .foregroundStyle(dimmed ? style.foregroundMuted : style.foreground)
                 .frame(width: 20, height: 20)
-                .background(Circle().fill(style.surface))
+                .background(style.surface, in: .circle)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(help)
         .help(help)
     }
 
@@ -238,10 +250,10 @@ public struct NotesTabView: View {
 }
 
 /// One note in the sidebar. A tap selects it; dragging it out of the notch turns it into a sticky window.
+/// Pure value inputs only (no `@ObservedObject`) so typing in the editor never redraws unchanged sidebar rows.
 private struct NoteSidebarRow: View {
     let note: NoteItem
     let isSelected: Bool
-    @ObservedObject private var notesService = NotesService.shared
 
     var body: some View {
         let style = isSelected ? NotchCardStyle.cream : NotchCardStyle.graphite
@@ -284,8 +296,9 @@ private struct NoteSidebarRow: View {
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            notesService.selectNote(note.id)
+            NotesService.shared.selectNote(note.id)
         }
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .gesture(
             DragGesture(minimumDistance: 6, coordinateSpace: .global)
                 .onChanged { _ in
@@ -297,13 +310,13 @@ private struct NoteSidebarRow: View {
         )
         .contextMenu {
             Button(note.isPinned ? "Unpin" : "Pin to Top") {
-                notesService.togglePin(id: note.id)
+                NotesService.shared.togglePin(id: note.id)
             }
 
             Menu("Color") {
                 ForEach(NoteColor.allCases) { color in
                     Button {
-                        notesService.setColor(id: note.id, color)
+                        NotesService.shared.setColor(id: note.id, color)
                     } label: {
                         Label(color.title, systemImage: note.noteColor == color ? "checkmark.circle.fill" : "circle.fill")
                     }
@@ -312,7 +325,7 @@ private struct NoteSidebarRow: View {
 
             if note.floating != nil {
                 Button("Dock") {
-                    notesService.dock(id: note.id)
+                    NotesService.shared.dock(id: note.id)
                 }
             } else {
                 Button("Pop Out") {
@@ -321,13 +334,13 @@ private struct NoteSidebarRow: View {
             }
 
             Button("Copy") {
-                notesService.copyNoteToClipboard(id: note.id)
+                NotesService.shared.copyNoteToClipboard(id: note.id)
             }
 
             Divider()
 
             Button("Delete", role: .destructive) {
-                notesService.deleteNote(id: note.id)
+                NotesService.shared.deleteNote(id: note.id)
             }
         }
     }

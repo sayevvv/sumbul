@@ -10,7 +10,7 @@ public struct CalendarTabView: View {
     private let monthStyle = NotchCardStyle.saffron
     private let rowStyle = NotchCardStyle.graphite
 
-    private let weekdaySymbols = ["S", "M", "T", "W", "T", "F", "S"]
+    private let weekdaySymbols = CalendarService.orderedWeekdaySymbols()
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
 
     public init() {}
@@ -31,9 +31,6 @@ public struct CalendarTabView: View {
                 rightAgendaColumn
                     .frame(width: halfWidth, height: geo.size.height)
             }
-        }
-        .onAppear {
-            calService.requestAndFetchSystemEvents()
         }
     }
 
@@ -77,6 +74,7 @@ public struct CalendarTabView: View {
                         .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Previous Month")
 
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
@@ -89,11 +87,12 @@ public struct CalendarTabView: View {
                         .frame(width: 16, height: 16)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Next Month")
             }
 
             // Weekday Header Row
             LazyVGrid(columns: columns, spacing: 1) {
-                ForEach(Array(weekdaySymbols.enumerated()), id: \.offset) { _, sym in
+                ForEach(weekdaySymbols.enumerated(), id: \.offset) { _, sym in
                     Text(sym)
                         .font(NotchFont.pixel(9, weight: 700))
                         .foregroundStyle(style.foregroundMuted)
@@ -153,26 +152,54 @@ public struct CalendarTabView: View {
 
     private var rightAgendaColumn: some View {
         let style = rowStyle
+        let dayEvents = calService.selectedDateEvents
 
         return VStack(alignment: .leading, spacing: 6) {
             // Selected Date Header
-            HStack {
+            HStack(spacing: 5) {
                 Text(calService.selectedDateHeading)
                     .font(NotchFont.pixel(11, weight: 700))
                     .foregroundStyle(style.foreground)
                     .lineLimit(1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                Text("\(calService.selectedDateEvents.count) event\(calService.selectedDateEvents.count == 1 ? "" : "s")")
-                    .font(.system(size: 8.5, weight: .medium))
-                    .foregroundStyle(style.foregroundMuted)
+                if !calService.calendarAccessGranted {
+                    let isDenied = calService.authorizationStatus == .denied || calService.authorizationStatus == .restricted
+                    Button {
+                        if isDenied {
+                            PermissionService.shared.openCalendarSettings()
+                        } else {
+                            Task {
+                                _ = await calService.requestAccessIfNeeded()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isDenied ? "gearshape" : "calendar.badge.plus")
+                                .font(.system(size: 8, weight: .semibold))
+                            Text(isDenied ? "Enable Sync" : "Sync Calendar")
+                                .font(NotchFont.pixel(8, weight: 700))
+                        }
+                        .foregroundStyle(NotchCardStyle.saffron.foreground)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(NotchCardStyle.saffron.surface))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isDenied ? "Open Calendar Privacy Settings" : "Sync Apple Calendar")
+                    .help(isDenied ? "Open System Settings → Privacy & Security → Calendars" : "Allow access to display Apple Calendar events")
+                } else {
+                    Text("\(dayEvents.count) event\(dayEvents.count == 1 ? "" : "s")")
+                        .font(.system(size: 8.5, weight: .medium))
+                        .foregroundStyle(style.foregroundMuted)
+                }
             }
 
             // Events List for Selected Day
-            ScrollView(.vertical, showsIndicators: false) {
+            ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 0) {
-                    if calService.selectedDateEvents.isEmpty {
+                    if dayEvents.isEmpty {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("No events scheduled")
                                 .font(.system(size: 9.5, weight: .medium))
@@ -183,7 +210,7 @@ public struct CalendarTabView: View {
                         }
                         .padding(.top, 10)
                     } else {
-                        ForEach(calService.selectedDateEvents) { ev in
+                        ForEach(dayEvents) { ev in
                             HStack(spacing: 6) {
                                 if ev.isSystemEvent {
                                     Image(systemName: "calendar")
@@ -198,6 +225,7 @@ public struct CalendarTabView: View {
                                             .foregroundStyle(ev.isCompleted ? style.label : style.foregroundMuted)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel(ev.isCompleted ? "Mark incomplete" : "Mark complete")
                                 }
 
                                 VStack(alignment: .leading, spacing: 1) {
@@ -223,6 +251,7 @@ public struct CalendarTabView: View {
                                             .frame(width: 14, height: 14)
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Delete \(ev.title)")
                                 }
                             }
                             .padding(.horizontal, 2)
@@ -233,6 +262,7 @@ public struct CalendarTabView: View {
                 }
                 .padding(.bottom, 2)
             }
+            .scrollIndicators(.hidden)
             .frame(maxHeight: .infinity)
 
             // Quick Add Event Row
@@ -267,6 +297,7 @@ public struct CalendarTabView: View {
                         .notchCard(NotchCardStyle.saffron, cornerRadius: 6, edge: 1.5)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Add Event")
             }
         }
     }
