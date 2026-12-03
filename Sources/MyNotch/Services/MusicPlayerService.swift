@@ -1,14 +1,17 @@
 import AppKit
 import AVFoundation
 import Combine
+import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
 public enum MusicSource: String, CaseIterable, Identifiable {
-    case auto = "Auto"
+    case auto = "Auto (Universal)"
     case appleMusic = "Apple Music"
     case spotify = "Spotify"
+    case browser = "Browser / YouTube"
+    case vlc = "VLC / Video"
     case builtIn = "Focus Synth / Local"
 
     public var id: String { rawValue }
@@ -72,26 +75,50 @@ public final class MusicPlayerService: ObservableObject {
     }
 
     @Published public private(set) var activeSourceLabel: String = "Focus Synth"
+    @Published public private(set) var activeSourceSymbol: String = "waveform"
     @Published public private(set) var trackTitle: String = "Midnight Focus Pad"
     @Published public private(set) var trackArtist: String = "Sumbul Ambient"
     @Published public private(set) var albumName: String = "Soundscapes"
     @Published public private(set) var isPlaying: Bool = false
     @Published public private(set) var currentTime: Double = 0
     @Published public private(set) var duration: Double = 180
+    @Published public private(set) var hasDurationInfo: Bool = true
     @Published public private(set) var artworkImage: NSImage? = nil
+    /// Bundle ID of the currently tracked external player/browser (used to focus the app on tap).
+    @Published public private(set) var activeSourceBundleID: String? = nil
 
     // Lyrics State
     @Published public private(set) var lyrics: [LyricLine] = []
     @Published public private(set) var isLoadingLyrics: Bool = false
     @Published public private(set) var currentLyricIndex: Int = 0
 
-    /// Online lyrics send the song title and artist to third-party providers, so the user can turn them off
-    @Published public var onlineLyricsEnabled: Bool = UserDefaults.standard.object(forKey: "MyNotch.onlineLyricsEnabled") as? Bool ?? true {
+    public static let onlineLyricsEnabledKey = "MyNotch.onlineLyricsEnabled"
+
+    /// Opt-in by default (`false`) so track titles are never sent to third-party lyric services without explicit consent.
+    public static func resolvedOnlineLyricsEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: onlineLyricsEnabledKey) as? Bool ?? false
+    }
+
+    /// Returns true only when the user explicitly opted into online lyrics AND the active track is not a local audio file or built-in synth.
+    public static func shouldFetchOnlineLyrics(
+        onlineLyricsEnabled: Bool,
+        isLocalAudioFile: Bool,
+        isBuiltInSource: Bool,
+        title: String
+    ) -> Bool {
+        guard onlineLyricsEnabled, !isLocalAudioFile, !isBuiltInSource else { return false }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Online lyrics send the song title and artist to third-party providers, so they are strictly opt-in.
+    @Published public var onlineLyricsEnabled: Bool = MusicPlayerService.resolvedOnlineLyricsEnabled() {
         didSet {
-            UserDefaults.standard.set(onlineLyricsEnabled, forKey: "MyNotch.onlineLyricsEnabled")
+            UserDefaults.standard.set(onlineLyricsEnabled, forKey: Self.onlineLyricsEnabledKey)
             if onlineLyricsEnabled {
                 reloadLyrics()
             } else {
+                lyricsTask?.cancel()
+                lyricsTask = nil
                 lastLyricsKey = ""
                 lyricsCache.removeAll(keepingCapacity: false)
                 lyrics = []
@@ -140,25 +167,69 @@ public final class MusicPlayerService: ObservableObject {
 
     private var lastLyricsKey: String = ""
     private var lyricsCache: [String: [LyricLine]] = [:]
+    private var lyricsTask: Task<Void, Never>?
     private let scriptRunner = AppleScriptRunner()
     private var isPlayerQueryInFlight = false
 
     private var audioEngine: AVAudioEngine?
     private var sourceNode: AVAudioSourceNode?
-    private var phase0: Float = 0
-    private var phase1: Float = 0
-    private var phase2: Float = 0
-    private var phase3: Float = 0
-    private var lfoPhase: Float = 0
+    private var lastSynthTickUptime: TimeInterval?
 
     private var pollTimer: Timer?
+    private var backgroundAudioTimer: Timer?
     private var isNotchExpanded: Bool = false
     private var isModuleEnabled: Bool = true
     private var isMusicTabActive: Bool = false
     private var isHomeActive: Bool = true
 
+    // Universal Now Playing state
+    private var lastActiveExternalApp: ActiveAudioProcess?
+    private var activeBrowserTab: (kind: MediaAppKind, windowIndex: Int, tabIndex: Int)?
+    private var browserJSSupported: [String: Bool] = [:]
+    private var youtubeOEmbedCache: [String: (title: String, author: String)] = [:]
+    private var inFlightYouTubeOEmbed = Set<String>()
+    private var lastUniversalArtworkAppBundleID: String?
+
+    /// True whenever the Collapsed Dynamic Island Music Pill should appear around the physical notch.
+    public var shouldShowCollapsedPill: Bool {
+        isModuleEnabled && isPlaying
+    }
+
     private init() {
         applyPresetMetadata()
+    }
+
+    public func activateSourceApp() {
+        guard let bundleID = activeSourceBundleID,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else {
+            return
+        }
+        app.activate()
+    }
+
+    /// Snapshot/testing helper to configure player presentation cleanly without mutating live external media apps.
+    public func configureForSnapshot(
+        title: String,
+        artist: String,
+        album: String = "",
+        sourceLabel: String,
+        sourceSymbol: String = "music.note",
+        isPlaying: Bool,
+        artwork: NSImage? = nil,
+        currentTime: Double = 42,
+        duration: Double = 180,
+        hasDurationInfo: Bool = true
+    ) {
+        self.trackTitle = title
+        self.trackArtist = artist
+        self.albumName = album
+        self.activeSourceLabel = sourceLabel
+        self.activeSourceSymbol = sourceSymbol
+        self.isPlaying = isPlaying
+        self.artworkImage = artwork
+        self.currentTime = currentTime
+        self.duration = duration
+        self.hasDurationInfo = hasDurationInfo
     }
 
     public func onNotchExpansionChanged(isExpanded: Bool) {
@@ -183,9 +254,15 @@ public final class MusicPlayerService: ObservableObject {
         if !isModuleEnabled {
             pollTimer?.invalidate()
             pollTimer = nil
+            backgroundAudioTimer?.invalidate()
+            backgroundAudioTimer = nil
+            lyricsTask?.cancel()
+            lyricsTask = nil
+            isLoadingLyrics = false
             stopSynthEngine()
             audioPlayer?.stop()
             audioPlayer = nil
+            isPlaying = false
             artworkImage = nil
             lastArtworkKey = ""
             artworkCache.removeAll(keepingCapacity: false)
@@ -198,14 +275,20 @@ public final class MusicPlayerService: ObservableObject {
 
         // Release lyrics from RAM whenever the user is not on the Music tab
         if !isMusicTabActive {
+            lyricsTask?.cancel()
+            lyricsTask = nil
+            if isLoadingLyrics {
+                isLoadingLyrics = false
+            }
             if !lyrics.isEmpty {
                 lyrics.removeAll(keepingCapacity: false)
             }
             lastLyricsKey = ""
         }
 
-        // Release artwork & compiled scripts if neither Music nor Home is active
-        if !isMusicTabActive && !isHomeActive {
+        // Keep artwork alive while music is playing so the Collapsed Dynamic Island Music Pill stays sharp;
+        // release it when idle and neither Music nor Home is visible.
+        if !isMusicTabActive && !isHomeActive && !isPlaying {
             artworkImage = nil
             lastArtworkKey = ""
             artworkCache.removeAll(keepingCapacity: false)
@@ -217,71 +300,132 @@ public final class MusicPlayerService: ObservableObject {
     }
 
     private func updatePollTimerState() {
-        let needsUIUpdates = isNotchExpanded && isModuleEnabled && (isMusicTabActive || isHomeActive)
-        let shouldPoll = needsUIUpdates || audioEngine != nil || (audioPlayer?.isPlaying == true)
-        guard shouldPoll else {
+        guard isModuleEnabled else {
             pollTimer?.invalidate()
             pollTimer = nil
+            backgroundAudioTimer?.invalidate()
+            backgroundAudioTimer = nil
             return
         }
-        guard pollTimer == nil else { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.refreshState()
+
+        let needsForegroundPoll = (isNotchExpanded && (isMusicTabActive || isHomeActive))
+            || audioEngine != nil
+            || (audioPlayer?.isPlaying == true)
+
+        if needsForegroundPoll {
+            backgroundAudioTimer?.invalidate()
+            backgroundAudioTimer = nil
+            if pollTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.refreshState()
+                    }
+                }
+                timer.tolerance = 0.09
+                pollTimer = timer
+            }
+        } else {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            // Ultra-lightweight CoreAudio-only watcher while notch is collapsed so the
+            // Dynamic Island Music Pill appears immediately when Spotify, Apple Music, YouTube, or VLC plays,
+            // while executing ZERO AppleScript whenever the Mac is silent.
+            if backgroundAudioTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 1.4, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.pollBackgroundAudioIfNeeded()
+                    }
+                }
+                timer.tolerance = 0.35
+                backgroundAudioTimer = timer
             }
         }
-        timer.tolerance = 0.08
-        pollTimer = timer
+    }
+
+    /// Runs while the notch is collapsed: inspects public CoreAudio process output in ~0.1 ms.
+    /// Executes ZERO AppleScript if no external media app is outputting audio and nothing is playing.
+    private func pollBackgroundAudioIfNeeded() {
+        guard isModuleEnabled, !isNotchExpanded else { return }
+        let activeAudio = CoreAudioActivityScanner.activeAudioApps()
+        if !activeAudio.isEmpty || isPlaying {
+            refreshState(prefetchedAudioApps: activeAudio)
+        }
+    }
+
+    private enum ResolvedMediaTarget: Equatable {
+        case spotify
+        case appleMusic
+        case vlc
+        case quickTime
+        case browser(ActiveAudioProcess, isAudioOutputActive: Bool)
+        case genericApp(ActiveAudioProcess, isAudioOutputActive: Bool)
+        case builtIn
     }
 
     public func togglePlayPause() {
-        let resolved = resolveTargetSource()
-        switch resolved {
+        let target = resolveTarget(activeAudioApps: CoreAudioActivityScanner.activeAudioApps())
+        switch target {
         case .appleMusic:
             runAppleScript("""
             if application "Music" is running then
                 tell application "Music" to playpause
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                self.refreshState()
-            }
+            scheduleDelayedRefresh(0.18)
         case .spotify:
             runAppleScript("""
             if application "Spotify" is running then
                 tell application "Spotify" to playpause
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                self.refreshState()
-            }
-        case .builtIn, .auto:
+            scheduleDelayedRefresh(0.18)
+        case .vlc:
+            runAppleScript(UniversalMediaScripts.vlcPlayPauseScript)
+            scheduleDelayedRefresh(0.20)
+        case .quickTime:
+            runAppleScript(UniversalMediaScripts.quickTimePlayPauseScript)
+            scheduleDelayedRefresh(0.20)
+        case .browser(let app, _):
+            performBrowserControl(app: app, action: .playPause, fallbackKey: .playPause)
+        case .genericApp:
+            SystemMediaKeyController.send(.playPause)
+            scheduleDelayedRefresh(0.25)
+        case .builtIn:
             toggleBuiltInPlayback()
         }
     }
 
     public func nextTrack() {
-        let resolved = resolveTargetSource()
-        switch resolved {
+        let target = resolveTarget(activeAudioApps: CoreAudioActivityScanner.activeAudioApps())
+        switch target {
         case .appleMusic:
             runAppleScript("""
             if application "Music" is running then
                 tell application "Music" to next track
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.refreshState()
-            }
+            scheduleDelayedRefresh(0.25)
         case .spotify:
             runAppleScript("""
             if application "Spotify" is running then
                 tell application "Spotify" to next track
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.refreshState()
-            }
-        case .builtIn, .auto:
+            scheduleDelayedRefresh(0.25)
+        case .vlc:
+            runAppleScript(UniversalMediaScripts.vlcNextScript)
+            scheduleDelayedRefresh(0.25)
+        case .quickTime:
+            let nextSec = min(duration, currentTime + 10)
+            runAppleScript(UniversalMediaScripts.quickTimeSeekScript(seconds: Int(nextSec)))
+            currentTime = nextSec
+            scheduleDelayedRefresh(0.25)
+        case .browser(let app, _):
+            performBrowserControl(app: app, action: .next, fallbackKey: .next)
+        case .genericApp:
+            SystemMediaKeyController.send(.next)
+            scheduleDelayedRefresh(0.25)
+        case .builtIn:
             localFileURL = nil
             audioPlayer?.stop()
             audioPlayer = nil
@@ -294,27 +438,36 @@ public final class MusicPlayerService: ObservableObject {
     }
 
     public func previousTrack() {
-        let resolved = resolveTargetSource()
-        switch resolved {
+        let target = resolveTarget(activeAudioApps: CoreAudioActivityScanner.activeAudioApps())
+        switch target {
         case .appleMusic:
             runAppleScript("""
             if application "Music" is running then
                 tell application "Music" to previous track
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.refreshState()
-            }
+            scheduleDelayedRefresh(0.25)
         case .spotify:
             runAppleScript("""
             if application "Spotify" is running then
                 tell application "Spotify" to previous track
             end if
             """)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.refreshState()
-            }
-        case .builtIn, .auto:
+            scheduleDelayedRefresh(0.25)
+        case .vlc:
+            runAppleScript(UniversalMediaScripts.vlcPreviousScript)
+            scheduleDelayedRefresh(0.25)
+        case .quickTime:
+            let prevSec = max(0, currentTime - 10)
+            runAppleScript(UniversalMediaScripts.quickTimeSeekScript(seconds: Int(prevSec)))
+            currentTime = prevSec
+            scheduleDelayedRefresh(0.25)
+        case .browser(let app, _):
+            performBrowserControl(app: app, action: .previous, fallbackKey: .previous)
+        case .genericApp:
+            SystemMediaKeyController.send(.previous)
+            scheduleDelayedRefresh(0.25)
+        case .builtIn:
             localFileURL = nil
             audioPlayer?.stop()
             audioPlayer = nil
@@ -327,29 +480,95 @@ public final class MusicPlayerService: ObservableObject {
     }
 
     public func seek(to seconds: Double) {
-        let resolved = resolveTargetSource()
-        switch resolved {
+        let clamped = max(0, min(duration, seconds))
+        let target = resolveTarget(activeAudioApps: CoreAudioActivityScanner.activeAudioApps())
+        switch target {
         case .appleMusic:
             runAppleScript("""
             if application "Music" is running then
-                tell application "Music" to set player position to \(Int(seconds))
+                tell application "Music" to set player position to \(Int(clamped))
             end if
             """)
-            currentTime = seconds
+            currentTime = clamped
         case .spotify:
             runAppleScript("""
             if application "Spotify" is running then
-                tell application "Spotify" to set player position to \(Int(seconds))
+                tell application "Spotify" to set player position to \(Int(clamped))
             end if
             """)
-            currentTime = seconds
-        case .builtIn, .auto:
-            if let player = audioPlayer {
-                player.currentTime = seconds
+            currentTime = clamped
+        case .vlc:
+            runAppleScript(UniversalMediaScripts.vlcSeekScript(seconds: Int(clamped)))
+            currentTime = clamped
+        case .quickTime:
+            runAppleScript(UniversalMediaScripts.quickTimeSeekScript(seconds: Int(clamped)))
+            currentTime = clamped
+        case .browser(let app, _):
+            guard hasDurationInfo,
+                  let tab = activeBrowserTab,
+                  tab.kind.bundleID == app.bundleID,
+                  browserJSSupported[app.bundleID] != false,
+                  let script = UniversalMediaScripts.browserDOMControlScript(
+                    kind: tab.kind,
+                    windowIndex: tab.windowIndex,
+                    tabIndex: tab.tabIndex,
+                    action: .seek(clamped)
+                  ) else {
+                return
             }
-            currentTime = seconds
+            runAppleScript(script)
+            currentTime = clamped
+        case .genericApp:
+            return
+        case .builtIn:
+            if let player = audioPlayer {
+                player.currentTime = clamped
+            }
+            currentTime = clamped
         }
         updateCurrentLyricIndex()
+    }
+
+    private func scheduleDelayedRefresh(_ delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.refreshState()
+            }
+        }
+    }
+
+    private func performBrowserControl(
+        app: ActiveAudioProcess,
+        action: UniversalMediaScripts.BrowserControlAction,
+        fallbackKey: SystemMediaKey
+    ) {
+        if let tab = activeBrowserTab,
+           tab.kind.bundleID == app.bundleID,
+           browserJSSupported[app.bundleID] != false,
+           let script = UniversalMediaScripts.browserDOMControlScript(
+            kind: tab.kind,
+            windowIndex: tab.windowIndex,
+            tabIndex: tab.tabIndex,
+            action: action
+           ) {
+            Task { [weak self] in
+                guard let self else { return }
+                let output = await self.scriptRunner.run(script)
+                if let str = output?.string, str == "ok" {
+                    self.browserJSSupported[app.bundleID] = true
+                } else {
+                    if output == nil {
+                        self.browserJSSupported[app.bundleID] = false
+                    }
+                    SystemMediaKeyController.send(fallbackKey)
+                }
+                self.scheduleDelayedRefresh(0.25)
+            }
+            return
+        }
+
+        SystemMediaKeyController.send(fallbackKey)
+        scheduleDelayedRefresh(0.25)
     }
 
     public func openLocalAudioFile() {
@@ -373,16 +592,22 @@ public final class MusicPlayerService: ObservableObject {
             player.play()
             self.audioPlayer = player
             self.localFileURL = url
-            self.selectedSource = .builtIn
-            self.activeSourceLabel = "Local File"
+            self.activeSourceLabel = "Local Audio"
             self.trackTitle = url.deletingPathExtension().lastPathComponent
             self.trackArtist = "Local Audio"
             self.albumName = url.lastPathComponent
             self.duration = max(player.duration, 1)
             self.currentTime = 0
             self.isPlaying = true
+            self.selectedSource = .builtIn
+            updatePollTimerState()
             extractLocalFileArtwork(url: url)
-            fetchLyricsIfNeeded(title: trackTitle, artist: "", album: "", duration: duration)
+            // Never send private local audio filenames to external lyrics services
+            lyricsTask?.cancel()
+            lyricsTask = nil
+            lastLyricsKey = ""
+            lyrics = []
+            isLoadingLyrics = false
         } catch {
             print("Failed to load audio file: \(error)")
         }
@@ -413,22 +638,78 @@ public final class MusicPlayerService: ObservableObject {
         }
     }
 
-    private func resolveTargetSource() -> MusicSource {
+    private func target(for app: ActiveAudioProcess, isAudioOutputActive: Bool) -> ResolvedMediaTarget {
+        switch app.kind {
+        case .spotify: return .spotify
+        case .appleMusic: return .appleMusic
+        case .vlc: return .vlc
+        case .quickTime: return .quickTime
+        case .safari, .chromium: return .browser(app, isAudioOutputActive: isAudioOutputActive)
+        case .generic: return .genericApp(app, isAudioOutputActive: isAudioOutputActive)
+        }
+    }
+
+    private func resolveTarget(activeAudioApps: [ActiveAudioProcess]) -> ResolvedMediaTarget {
         switch selectedSource {
-        case .appleMusic:
-            return isAppRunning(bundleID: "com.apple.Music") ? .appleMusic : .builtIn
-        case .spotify:
-            return isAppRunning(bundleID: "com.spotify.client") ? .spotify : .builtIn
         case .builtIn:
             return .builtIn
+
+        case .appleMusic:
+            return isAppRunning(bundleID: "com.apple.Music") ? .appleMusic : .builtIn
+
+        case .spotify:
+            return isAppRunning(bundleID: "com.spotify.client") ? .spotify : .builtIn
+
+        case .vlc:
+            if let activeVideo = activeAudioApps.first(where: { $0.kind.isVideoPlayer }) {
+                lastActiveExternalApp = activeVideo
+                return target(for: activeVideo, isAudioOutputActive: true)
+            }
+            if let runningVideo = CoreAudioActivityScanner.runningVideoPlayers().first {
+                lastActiveExternalApp = runningVideo
+                return target(for: runningVideo, isAudioOutputActive: false)
+            }
+            return .builtIn
+
+        case .browser:
+            if let activeBrowser = activeAudioApps.first(where: { $0.kind.isBrowser }) {
+                lastActiveExternalApp = activeBrowser
+                return .browser(activeBrowser, isAudioOutputActive: true)
+            }
+            if let prev = lastActiveExternalApp, prev.kind.isBrowser, isAppRunning(bundleID: prev.bundleID) {
+                return .browser(prev, isAudioOutputActive: false)
+            }
+            if let runningBrowser = CoreAudioActivityScanner.runningBrowsers().first {
+                lastActiveExternalApp = runningBrowser
+                return .browser(runningBrowser, isAudioOutputActive: false)
+            }
+            return .builtIn
+
         case .auto:
-            if isAppRunning(bundleID: "com.spotify.client") {
-                return .spotify
-            } else if isAppRunning(bundleID: "com.apple.Music") {
-                return .appleMusic
-            } else {
+            // 1. Built-in synth or local file wins when actively playing
+            if audioEngine != nil || (audioPlayer?.isPlaying == true) {
                 return .builtIn
             }
+            // 2. Any app actively outputting audio through CoreAudio wins immediately
+            if let primaryActive = activeAudioApps.first {
+                lastActiveExternalApp = primaryActive
+                return target(for: primaryActive, isAudioOutputActive: true)
+            }
+            // 3. Keep showing the last active external player/browser while paused so user can resume cleanly
+            if let prev = lastActiveExternalApp, isAppRunning(bundleID: prev.bundleID) {
+                return target(for: prev, isAudioOutputActive: false)
+            }
+            // 4. Fallback to running Spotify, Apple Music, or VLC/QuickTime
+            if isAppRunning(bundleID: "com.spotify.client") {
+                return .spotify
+            }
+            if isAppRunning(bundleID: "com.apple.Music") {
+                return .appleMusic
+            }
+            if let videoPlayer = CoreAudioActivityScanner.runningVideoPlayers().first {
+                return target(for: videoPlayer, isAudioOutputActive: false)
+            }
+            return .builtIn
         }
     }
 
@@ -437,28 +718,36 @@ public final class MusicPlayerService: ObservableObject {
         !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
     }
 
-    public func refreshState() {
-        let resolved = resolveTargetSource()
+    public func refreshState(prefetchedAudioApps: [ActiveAudioProcess]? = nil) {
+        let activeAudio = prefetchedAudioApps ?? CoreAudioActivityScanner.activeAudioApps()
+        let resolved = resolveTarget(activeAudioApps: activeAudio)
         switch resolved {
-        case .spotify, .appleMusic:
-            queryPlayer(resolved)
-        case .builtIn, .auto:
+        case .spotify:
+            queryDedicatedPlayer(.spotify)
+        case .appleMusic:
+            queryDedicatedPlayer(.appleMusic)
+        case .vlc:
+            queryVideoPlayer(.vlc)
+        case .quickTime:
+            queryVideoPlayer(.quickTime)
+        case .browser(let app, let isAudioActive):
+            queryBrowser(app, isAudioOutputActive: isAudioActive)
+        case .genericApp(let app, let isAudioActive):
+            applyGenericAppState(app, isAudioOutputActive: isAudioActive)
+        case .builtIn:
             fallbackToBuiltInTick()
             updateCurrentLyricIndex()
         }
     }
 
-    /// Asks the player off the main thread; while one answer is pending, further poll ticks are skipped
-    /// so a slow or hung player cannot pile up requests
-    private func queryPlayer(_ source: MusicSource) {
+    /// Asks Spotify or Apple Music off the main thread; while one answer is pending, further poll ticks are skipped.
+    private func queryDedicatedPlayer(_ source: MusicSource) {
         guard !isPlayerQueryInFlight else { return }
         isPlayerQueryInFlight = true
         let script = source == .spotify ? Self.spotifyStateScript : Self.appleMusicStateScript
         Task {
             let output = await scriptRunner.run(script)
             isPlayerQueryInFlight = false
-            // The source may have changed while the player was answering
-            guard resolveTargetSource() == source else { return }
             let applied: Bool
             if let text = output?.string, text != "STOPPED" {
                 applied = source == .spotify ? applySpotifyState(text) : applyAppleMusicState(text)
@@ -472,22 +761,277 @@ public final class MusicPlayerService: ObservableObject {
         }
     }
 
+    private func queryVideoPlayer(_ kind: MediaAppKind) {
+        guard !isPlayerQueryInFlight else { return }
+        isPlayerQueryInFlight = true
+        let script = (kind == .vlc) ? UniversalMediaScripts.vlcStateScript : UniversalMediaScripts.quickTimeStateScript
+        Task {
+            let output = await scriptRunner.run(script)
+            isPlayerQueryInFlight = false
+            if let text = output?.string, text != "STOPPED" {
+                applyVideoPlayerState(text, kind: kind)
+            } else {
+                fallbackToBuiltInTick()
+            }
+            updateCurrentLyricIndex()
+        }
+    }
+
+    private func applyVideoPlayerState(_ output: String, kind: MediaAppKind) {
+        let parts = output.components(separatedBy: "||")
+        guard parts.count >= 4 else { return }
+        stopSynthEngine()
+        let label = kind.displayName
+        if activeSourceLabel != label { activeSourceLabel = label }
+        if activeSourceSymbol != kind.symbolName { activeSourceSymbol = kind.symbolName }
+        if activeSourceBundleID != kind.bundleID { activeSourceBundleID = kind.bundleID }
+        if !hasDurationInfo { hasDurationInfo = true }
+        let newPlaying = parts[0].lowercased().contains("true")
+        if isPlaying != newPlaying { isPlaying = newPlaying }
+        let cleanTitle = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        if trackTitle != cleanTitle { trackTitle = cleanTitle.isEmpty ? label : cleanTitle }
+        if trackArtist != label { trackArtist = label }
+        if albumName != label { albumName = label }
+        let newDur = max(Self.parseAppleScriptDouble(parts[2]) ?? 1, 1)
+        if abs(duration - newDur) > 0.5 { duration = newDur }
+        let newPos = max(0, Self.parseAppleScriptDouble(parts[3]) ?? 0)
+        if abs(currentTime - newPos) > 0.1 { currentTime = newPos }
+        applyFallbackAppIconArtwork(bundleID: kind.bundleID)
+    }
+
+    private func queryBrowser(_ app: ActiveAudioProcess, isAudioOutputActive: Bool) {
+        guard !isPlayerQueryInFlight else { return }
+        isPlayerQueryInFlight = true
+        let tabScript: String
+        switch app.kind {
+        case .safari(let name, _):
+            tabScript = UniversalMediaScripts.safariTabsScript(appName: name)
+        case .chromium(let name, _):
+            tabScript = UniversalMediaScripts.chromiumTabsScript(appName: name)
+        default:
+            isPlayerQueryInFlight = false
+            applyGenericAppState(app, isAudioOutputActive: isAudioOutputActive)
+            return
+        }
+
+        Task {
+            let tabOutput = await scriptRunner.run(tabScript)
+            let tabs = tabOutput?.string.map { BrowserMediaParser.parseTabListOutput($0) } ?? []
+            guard let bestTab = BrowserMediaParser.selectBestTab(from: tabs) else {
+                isPlayerQueryInFlight = false
+                applyGenericAppState(app, isAudioOutputActive: isAudioOutputActive)
+                return
+            }
+
+            activeBrowserTab = (app.kind, bestTab.windowIndex, bestTab.tabIndex)
+            let parsed = BrowserMediaParser.parse(url: bestTab.url, rawTitle: bestTab.title, browserName: app.appName)
+
+            // Optionally enrich with DOM MediaSession + live video currentTime/duration if browser allows JS from Apple Events
+            var domOutput: String? = nil
+            if browserJSSupported[app.bundleID] != false,
+               let domScript = UniversalMediaScripts.browserDOMQueryScript(
+                kind: app.kind,
+                windowIndex: bestTab.windowIndex,
+                tabIndex: bestTab.tabIndex
+               ) {
+                if let res = await scriptRunner.run(domScript), let str = res.string, !str.isEmpty {
+                    browserJSSupported[app.bundleID] = true
+                    domOutput = str
+                } else {
+                    browserJSSupported[app.bundleID] = false
+                }
+            }
+
+            isPlayerQueryInFlight = false
+            applyBrowserMediaState(
+                app: app,
+                parsed: parsed,
+                domOutput: domOutput,
+                isAudioOutputActive: isAudioOutputActive
+            )
+            updateCurrentLyricIndex()
+        }
+    }
+
+    private func applyBrowserMediaState(
+        app: ActiveAudioProcess,
+        parsed: ParsedBrowserMedia,
+        domOutput: String?,
+        isAudioOutputActive: Bool
+    ) {
+        stopSynthEngine()
+        var resolvedPlaying = isAudioOutputActive
+        var resolvedTitle = parsed.title
+        var resolvedArtist = parsed.artist
+        var resolvedAlbum = parsed.album
+        var resolvedArtworkURL = parsed.artworkURL
+        var resolvedDuration: Double = 0
+        var resolvedPosition: Double = 0
+        var hasTime = false
+
+        if let domOutput {
+            let parts = domOutput.components(separatedBy: "||")
+            if parts.count >= 7 {
+                let domPlaying = parts[0].lowercased() == "playing"
+                resolvedPlaying = domPlaying || isAudioOutputActive
+                let domTitle = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !domTitle.isEmpty { resolvedTitle = BrowserMediaParser.cleanTabTitle(domTitle) }
+                let domArtist = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !domArtist.isEmpty { resolvedArtist = domArtist }
+                let domAlbum = parts[3].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !domAlbum.isEmpty { resolvedAlbum = domAlbum }
+                if let dur = Self.parseAppleScriptDouble(parts[4]), dur > 0 {
+                    resolvedDuration = dur
+                    resolvedPosition = max(0, Self.parseAppleScriptDouble(parts[5]) ?? 0)
+                    hasTime = true
+                }
+                let domArt = parts[6].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !domArt.isEmpty { resolvedArtworkURL = domArt }
+            }
+        } else if let videoID = parsed.youtubeVideoID {
+            // Enrich YouTube artist with real channel name via cached oEmbed when DOM JS is off
+            if let cached = youtubeOEmbedCache[videoID] {
+                if parsed.artist == "YouTube" || parsed.artist == "YouTube Music" || parsed.artist == app.appName {
+                    resolvedArtist = cached.author
+                }
+            } else {
+                fetchYouTubeOEmbedIfNeeded(videoID: videoID)
+            }
+        }
+
+        if activeSourceLabel != parsed.siteName { activeSourceLabel = parsed.siteName }
+        let symbol = parsed.youtubeVideoID != nil ? "play.rectangle.fill" : "globe"
+        if activeSourceSymbol != symbol { activeSourceSymbol = symbol }
+        if activeSourceBundleID != app.bundleID { activeSourceBundleID = app.bundleID }
+        if isPlaying != resolvedPlaying { isPlaying = resolvedPlaying }
+        if trackTitle != resolvedTitle { trackTitle = resolvedTitle }
+        if trackArtist != resolvedArtist { trackArtist = resolvedArtist }
+        if albumName != resolvedAlbum { albumName = resolvedAlbum }
+        if hasDurationInfo != hasTime { hasDurationInfo = hasTime }
+
+        if hasTime {
+            if abs(duration - resolvedDuration) > 0.5 { duration = resolvedDuration }
+            if abs(currentTime - resolvedPosition) > 0.1 { currentTime = resolvedPosition }
+        } else {
+            if duration != 0 { duration = 0 }
+            if currentTime != 0 { currentTime = 0 }
+        }
+
+        if let artURL = resolvedArtworkURL, !artURL.isEmpty {
+            updateRemoteArtwork(urlString: artURL)
+        } else {
+            applyFallbackAppIconArtwork(bundleID: app.bundleID)
+        }
+
+        if parsed.isRecognizedMediaSite {
+            fetchLyricsIfNeeded(
+                title: resolvedTitle,
+                artist: resolvedArtist,
+                album: resolvedAlbum,
+                duration: max(resolvedDuration, 180)
+            )
+        }
+    }
+
+    private func applyGenericAppState(_ app: ActiveAudioProcess, isAudioOutputActive: Bool) {
+        stopSynthEngine()
+        if activeSourceLabel != app.appName { activeSourceLabel = app.appName }
+        if activeSourceSymbol != app.kind.symbolName { activeSourceSymbol = app.kind.symbolName }
+        if activeSourceBundleID != app.bundleID { activeSourceBundleID = app.bundleID }
+        if isPlaying != isAudioOutputActive { isPlaying = isAudioOutputActive }
+        let title = isAudioOutputActive ? "Playing in \(app.appName)" : "Paused in \(app.appName)"
+        if trackTitle != title { trackTitle = title }
+        if trackArtist != app.appName { trackArtist = app.appName }
+        if albumName != app.appName { albumName = app.appName }
+        if hasDurationInfo { hasDurationInfo = false }
+        if duration != 0 { duration = 0 }
+        if currentTime != 0 { currentTime = 0 }
+        applyFallbackAppIconArtwork(bundleID: app.bundleID)
+    }
+
+    private func applyFallbackAppIconArtwork(bundleID: String) {
+        let key = "appicon:\(bundleID)"
+        guard key != lastArtworkKey else { return }
+        lastArtworkKey = key
+        lastUniversalArtworkAppBundleID = bundleID
+        if let cached = artworkCache[key] {
+            artworkImage = cached
+            return
+        }
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            icon.size = NSSize(width: 96, height: 96)
+            cacheArtwork(icon, forKey: key)
+            artworkImage = icon
+        } else {
+            artworkImage = nil
+        }
+    }
+
+    private func fetchYouTubeOEmbedIfNeeded(videoID: String) {
+        guard !inFlightYouTubeOEmbed.contains(videoID),
+              youtubeOEmbedCache[videoID] == nil,
+              let url = URL(string: "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=\(videoID)&format=json") else {
+            return
+        }
+        inFlightYouTubeOEmbed.insert(videoID)
+        Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.inFlightYouTubeOEmbed.remove(videoID)
+                }
+            }
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 3.5
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let author = json["author_name"] as? String,
+                  !author.isEmpty else {
+                return
+            }
+            let title = (json["title"] as? String) ?? ""
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.youtubeOEmbedCache.count >= 20 {
+                    self.youtubeOEmbedCache.removeAll(keepingCapacity: true)
+                }
+                self.youtubeOEmbedCache[videoID] = (title: title, author: author)
+                if self.trackArtist == "YouTube" || self.trackArtist == "YouTube Music" {
+                    self.trackArtist = author
+                }
+            }
+        }
+    }
+
     /// Runs every poll tick, so each value is written only when it changed: a @Published write
     /// refreshes every view that observes this service even when the value is the same
     private func fallbackToBuiltInTick() {
         if let player = audioPlayer {
             if activeSourceLabel != "Local Audio" { activeSourceLabel = "Local Audio" }
+            if activeSourceSymbol != "music.note" { activeSourceSymbol = "music.note" }
+            if activeSourceBundleID != nil { activeSourceBundleID = nil }
+            if !hasDurationInfo { hasDurationInfo = true }
             if isPlaying != player.isPlaying { isPlaying = player.isPlaying }
             if currentTime != player.currentTime { currentTime = player.currentTime }
             let playerDuration = max(player.duration, 1)
             if duration != playerDuration { duration = playerDuration }
         } else {
             if activeSourceLabel != "Focus Synth" { activeSourceLabel = "Focus Synth" }
+            if activeSourceSymbol != "waveform" { activeSourceSymbol = "waveform" }
+            if activeSourceBundleID != nil { activeSourceBundleID = nil }
+            if !hasDurationInfo { hasDurationInfo = true }
             applyPresetMetadata()
             if artworkImage != nil { artworkImage = nil }
             lastArtworkKey = ""
             if isPlaying {
-                currentTime = (currentTime + 0.6).truncatingRemainder(dividingBy: duration)
+                let now = ProcessInfo.processInfo.systemUptime
+                if let last = lastSynthTickUptime {
+                    let delta = max(0, min(5.0, now - last))
+                    currentTime = (currentTime + delta).truncatingRemainder(dividingBy: duration)
+                }
+                lastSynthTickUptime = now
+            } else {
+                lastSynthTickUptime = nil
             }
         }
     }
@@ -521,6 +1065,7 @@ public final class MusicPlayerService: ObservableObject {
                 player.play()
                 isPlaying = true
             }
+            updatePollTimerState()
             return
         }
 
@@ -546,32 +1091,33 @@ public final class MusicPlayerService: ObservableObject {
         let sampleRate = Float(outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 44100)
         let preset = presets[currentPresetIndex]
         let freqs = preset.chordFreqs
+        // Dedicated non-isolated oscillator state owned exclusively by the real-time audio render callback
+        let osc = SynthOscillatorState()
 
-        let srcNode = AVAudioSourceNode { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
-            guard let self = self else { return noErr }
+        let srcNode = AVAudioSourceNode { _, _, frameCount, audioBufferList -> OSStatus in
             let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
             let twoPi = 2.0 * Float.pi
 
             for frame in 0..<Int(frameCount) {
-                self.lfoPhase += twoPi * 0.18 / sampleRate
-                if self.lfoPhase > twoPi { self.lfoPhase -= twoPi }
-                let lfo = 0.65 + 0.35 * sin(self.lfoPhase)
+                osc.lfoPhase += twoPi * 0.18 / sampleRate
+                if osc.lfoPhase > twoPi { osc.lfoPhase -= twoPi }
+                let lfo = 0.65 + 0.35 * sin(osc.lfoPhase)
 
-                self.phase0 += twoPi * freqs[0] / sampleRate
-                self.phase1 += twoPi * freqs[1] / sampleRate
-                self.phase2 += twoPi * freqs[2] / sampleRate
-                self.phase3 += twoPi * freqs[3] / sampleRate
+                osc.phase0 += twoPi * freqs[0] / sampleRate
+                osc.phase1 += twoPi * freqs[1] / sampleRate
+                osc.phase2 += twoPi * freqs[2] / sampleRate
+                osc.phase3 += twoPi * freqs[3] / sampleRate
 
-                if self.phase0 > twoPi { self.phase0 -= twoPi }
-                if self.phase1 > twoPi { self.phase1 -= twoPi }
-                if self.phase2 > twoPi { self.phase2 -= twoPi }
-                if self.phase3 > twoPi { self.phase3 -= twoPi }
+                if osc.phase0 > twoPi { osc.phase0 -= twoPi }
+                if osc.phase1 > twoPi { osc.phase1 -= twoPi }
+                if osc.phase2 > twoPi { osc.phase2 -= twoPi }
+                if osc.phase3 > twoPi { osc.phase3 -= twoPi }
 
                 let sample = (
-                    sin(self.phase0) * 0.35 +
-                    sin(self.phase1) * 0.25 +
-                    sin(self.phase2) * 0.20 +
-                    sin(self.phase3) * 0.15
+                    sin(osc.phase0) * 0.35 +
+                    sin(osc.phase1) * 0.25 +
+                    sin(osc.phase2) * 0.20 +
+                    sin(osc.phase3) * 0.15
                 ) * 0.18 * lfo
 
                 for buffer in ablPointer {
@@ -590,6 +1136,7 @@ public final class MusicPlayerService: ObservableObject {
             try engine.start()
             self.audioEngine = engine
             self.sourceNode = srcNode
+            self.lastSynthTickUptime = ProcessInfo.processInfo.systemUptime
             updatePollTimerState()
         } catch {
             print("Failed to start synth engine: \(error)")
@@ -597,6 +1144,7 @@ public final class MusicPlayerService: ObservableObject {
     }
 
     private func stopSynthEngine() {
+        lastSynthTickUptime = nil
         guard audioEngine != nil else { return }
         audioEngine?.stop()
         audioEngine = nil
@@ -632,6 +1180,9 @@ public final class MusicPlayerService: ObservableObject {
         guard parts.count >= 6 else { return false }
         stopSynthEngine()
         if activeSourceLabel != "Spotify" { activeSourceLabel = "Spotify" }
+        if activeSourceSymbol != "music.note" { activeSourceSymbol = "music.note" }
+        if activeSourceBundleID != "com.spotify.client" { activeSourceBundleID = "com.spotify.client" }
+        if !hasDurationInfo { hasDurationInfo = true }
         let newPlaying = parts[0].lowercased().contains("playing")
         if isPlaying != newPlaying { isPlaying = newPlaying }
         if trackTitle != parts[1] { trackTitle = parts[1] }
@@ -644,7 +1195,7 @@ public final class MusicPlayerService: ObservableObject {
 
         if parts.count >= 7 {
             let artURLString = parts[6].trimmingCharacters(in: .whitespacesAndNewlines)
-            updateSpotifyArtwork(urlString: artURLString)
+            updateRemoteArtwork(urlString: artURLString)
         }
         fetchLyricsIfNeeded(title: trackTitle, artist: trackArtist, album: albumName, duration: duration)
         return true
@@ -674,28 +1225,184 @@ public final class MusicPlayerService: ObservableObject {
         artworkCache[key] = image
     }
 
-    private func updateSpotifyArtwork(urlString: String) {
+    private static let safeArtworkSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: config, delegate: SafeArtworkRedirectDelegate(), delegateQueue: nil)
+    }()
+
+    /// Validates that a remote artwork URL uses HTTPS and points to a public, non-loopback, non-private host.
+    public nonisolated static func validatedRemoteArtworkURL(from urlString: String) -> URL? {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.user == nil,
+              components.password == nil,
+              let rawHost = components.host,
+              !rawHost.isEmpty,
+              let url = components.url else {
+            return nil
+        }
+        guard isSafePublicArtworkHost(rawHost) else {
+            return nil
+        }
+        return url
+    }
+
+    private nonisolated static func isSafePublicArtworkHost(_ rawHost: String) -> Bool {
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else { return false }
+
+        // Block localhost & internal/mDNS suffixes
+        if host == "localhost"
+            || host == "ip6-localhost"
+            || host == "ip6-loopback"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".home.arpa")
+            || host.hasSuffix(".localdomain") {
+            return false
+        }
+
+        // Reject alternate / obfuscated IPv4 notations (octal leading zeros like 0177.0.0.1,
+        // hex like 0x7f.0.0.1, or shortened forms like 127.1) BEFORE inet_pton, since macOS
+        // resolvers can interpret leading-zero octets as octal while inet_pton parses decimal.
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        let allNumericOrHex = !labels.isEmpty && labels.allSatisfy { label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") {
+                let digits = label.dropFirst(2)
+                return !digits.isEmpty && digits.allSatisfy(\.isHexDigit)
+            }
+            return label.allSatisfy(\.isNumber)
+        }
+        if allNumericOrHex {
+            guard labels.count == 4 else { return false }
+            var octets: [UInt32] = []
+            for label in labels {
+                // Reject octal/hex prefixes or leading zeros like "0177"
+                if label.hasPrefix("0x") || (label.count > 1 && label.hasPrefix("0")) {
+                    return false
+                }
+                guard let value = UInt32(label), value <= 255 else {
+                    return false
+                }
+                octets.append(value)
+            }
+            let ip = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+            return isPublicIPv4(ip)
+        }
+
+        // Check IPv4 literal (fallback)
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            return isPublicIPv4(UInt32(bigEndian: ipv4.s_addr))
+        }
+
+        // Check IPv6 literal
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            return isPublicIPv6(ipv6)
+        }
+
+        // Reject bare single-label hostnames (e.g. "intranet", "metadata", integer IPs)
+        guard host.contains(".") else { return false }
+
+        return true
+    }
+
+    private nonisolated static func isPublicIPv4(_ ip: UInt32) -> Bool {
+        let a = (ip >> 24) & 0xFF
+        let b = (ip >> 16) & 0xFF
+        let c = (ip >> 8) & 0xFF
+
+        if a == 0 { return false }                              // 0.0.0.0/8 (this network)
+        if a == 10 { return false }                             // 10.0.0.0/8 (RFC 1918)
+        if a == 100 && (b & 0xC0) == 64 { return false }        // 100.64.0.0/10 (CGNAT)
+        if a == 127 { return false }                            // 127.0.0.0/8 (loopback)
+        if a == 169 && b == 254 { return false }                // 169.254.0.0/16 (link-local / cloud metadata)
+        if a == 172 && (16...31).contains(b) { return false }   // 172.16.0.0/12 (RFC 1918)
+        if a == 192 && b == 0 && (c == 0 || c == 2) { return false }
+        if a == 192 && b == 168 { return false }                // 192.168.0.0/16 (RFC 1918)
+        if a == 198 && (b == 18 || b == 19) { return false }    // 198.18.0.0/15 (benchmark)
+        if a >= 224 { return false }                            // Multicast & reserved
+        return true
+    }
+
+    private nonisolated static func isPublicIPv6(_ addr: in6_addr) -> Bool {
+        let bytes = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return false }
+
+        // :: (unspecified) and ::1 (loopback)
+        let first15Zero = bytes[0..<15].allSatisfy { $0 == 0 }
+        if first15Zero && (bytes[15] == 0 || bytes[15] == 1) { return false }
+
+        // fc00::/7 (Unique Local Address)
+        if (bytes[0] & 0xFE) == 0xFC { return false }
+
+        // fe80::/10 (Link-Local)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return false }
+
+        // ff00::/8 (Multicast)
+        if bytes[0] == 0xFF { return false }
+
+        // ::ffff:0:0/96 (IPv4-mapped IPv6)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let mappedIPv4 = (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isPublicIPv4(mappedIPv4)
+        }
+
+        return true
+    }
+
+    private func updateRemoteArtwork(urlString: String) {
         guard !urlString.isEmpty else {
             if artworkImage != nil { artworkImage = nil }
             lastArtworkKey = ""
             return
         }
-        guard urlString != lastArtworkKey else { return }
-        lastArtworkKey = urlString
+        guard let url = Self.validatedRemoteArtworkURL(from: urlString) else {
+            if artworkImage != nil { artworkImage = nil }
+            lastArtworkKey = ""
+            return
+        }
+        let key = url.absoluteString
+        guard key != lastArtworkKey else { return }
+        lastArtworkKey = key
 
-        if let cached = artworkCache[urlString] {
+        if let cached = artworkCache[key] {
             self.artworkImage = cached
             return
         }
 
-        guard let url = URL(string: urlString) else { return }
         Task {
             do {
-                let (data, _) = try await URLSession.shared.data(from: url)
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 8
+                let (data, response) = try await Self.safeArtworkSession.data(for: request)
+                // Enforce HTTP 2xx and sane maximum payload (10 MB) for album art
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    return
+                }
+                guard data.count <= 10 * 1024 * 1024 else { return }
                 if let compactImg = Self.downsampledArtwork(from: data) {
                     await MainActor.run {
-                        self.cacheArtwork(compactImg, forKey: urlString)
-                        if self.lastArtworkKey == urlString {
+                        self.cacheArtwork(compactImg, forKey: key)
+                        if self.lastArtworkKey == key {
                             self.artworkImage = compactImg
                         }
                     }
@@ -726,6 +1433,9 @@ public final class MusicPlayerService: ObservableObject {
         guard parts.count >= 6 else { return false }
         stopSynthEngine()
         if activeSourceLabel != "Apple Music" { activeSourceLabel = "Apple Music" }
+        if activeSourceSymbol != "music.note" { activeSourceSymbol = "music.note" }
+        if activeSourceBundleID != "com.apple.Music" { activeSourceBundleID = "com.apple.Music" }
+        if !hasDurationInfo { hasDurationInfo = true }
         let newPlaying = parts[0].lowercased().contains("playing")
         if isPlaying != newPlaying { isPlaying = newPlaying }
         if trackTitle != parts[1] { trackTitle = parts[1] }
@@ -780,14 +1490,22 @@ public final class MusicPlayerService: ObservableObject {
     private func fetchLyricsIfNeeded(title: String, artist: String, album: String, duration: Double) {
         // Only fetch or hold synced lyrics in RAM when the Music tab is actively selected
         guard isModuleEnabled && isMusicTabActive else { return }
-        guard onlineLyricsEnabled else {
+        let isLocalAudio = activeSourceLabel == "Local Audio" || (selectedSource == .builtIn && localFileURL != nil)
+        let isBuiltIn = selectedSource == .builtIn || activeSourceLabel == "Focus Synth"
+        guard Self.shouldFetchOnlineLyrics(
+            onlineLyricsEnabled: onlineLyricsEnabled,
+            isLocalAudioFile: isLocalAudio,
+            isBuiltInSource: isBuiltIn,
+            title: title
+        ) else {
+            lyricsTask?.cancel()
+            lyricsTask = nil
             if !lyrics.isEmpty { lyrics = [] }
             if isLoadingLyrics { isLoadingLyrics = false }
             return
         }
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTitle.isEmpty else { return }
 
         let key = "\(cleanTitle.lowercased())|\(cleanArtist.lowercased())"
         guard key != lastLyricsKey else { return }
@@ -807,11 +1525,13 @@ public final class MusicPlayerService: ObservableObject {
             return
         }
 
+        lyricsTask?.cancel()
         self.isLoadingLyrics = true
         self.lyrics = []
 
-        Task {
+        lyricsTask = Task {
             let fetched = await Self.fetchSyncedLyrics(title: cleanTitle, artist: cleanArtist, album: album, duration: duration)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 let isRealLyrics = fetched.count > 1 || (fetched.first?.text.contains("No synced lyrics") == false)
                 if isRealLyrics {
@@ -1105,5 +1825,32 @@ private final class AppleScriptRunner: @unchecked Sendable {
         let descriptor = script.executeAndReturnError(&error)
         if error != nil { return nil }
         return Output(string: descriptor.stringValue, data: descriptor.data)
+    }
+}
+
+/// Real-time audio thread oscillator phases for the built-in Focus Synth (kept strictly off `@MainActor`).
+private final class SynthOscillatorState: @unchecked Sendable {
+    var phase0: Float = 0
+    var phase1: Float = 0
+    var phase2: Float = 0
+    var phase3: Float = 0
+    var lfoPhase: Float = 0
+}
+
+/// Prevents SSRF via HTTP 3xx redirects to non-HTTPS, loopback, or private-network hosts.
+private final class SafeArtworkRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              MusicPlayerService.validatedRemoteArtworkURL(from: nextURL.absoluteString) != nil else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }

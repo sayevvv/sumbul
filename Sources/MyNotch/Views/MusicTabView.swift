@@ -3,11 +3,14 @@ import SwiftUI
 
 public struct MusicTabView: View {
     @ObservedObject var music = MusicPlayerService.shared
+    private let autoRefreshOnAppear: Bool
 
     // The player is the red card of Home carried over; the lyrics stay open on the glass
     private let playerStyle = NotchCardStyle.red
 
-    public init() {}
+    public init(autoRefreshOnAppear: Bool = true) {
+        self.autoRefreshOnAppear = autoRefreshOnAppear
+    }
 
     public var body: some View {
         GeometryReader { geo in
@@ -27,8 +30,17 @@ public struct MusicTabView: View {
             }
         }
         .onAppear {
-            music.refreshState()
+            if autoRefreshOnAppear {
+                music.refreshState()
+            }
         }
+    }
+
+    private var subtitleLine: String {
+        if music.trackArtist.isEmpty || music.trackArtist.caseInsensitiveCompare(music.activeSourceLabel) == .orderedSame {
+            return music.activeSourceLabel
+        }
+        return "\(music.trackArtist) · \(music.activeSourceLabel)"
     }
 
     // MARK: - Left 50%: Song & Controls
@@ -37,29 +49,35 @@ public struct MusicTabView: View {
         let style = playerStyle
 
         return VStack(alignment: .leading, spacing: 8) {
-            // Top: Cover Art + Title/Artist + Source Menu
+            // Top: Cover Art + Title/Artist/Source Badge + Source Menu
             HStack(spacing: 10) {
-                ZStack {
-                    if let art = music.artworkImage {
-                        Image(nsImage: art)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 40, height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(style.edge, lineWidth: 1)
-                            )
-                    } else {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(style.edge)
+                Button {
+                    music.activateSourceApp()
+                } label: {
+                    ZStack {
+                        if let art = music.artworkImage {
+                            Image(nsImage: art)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 40, height: 40)
+                                .clipShape(.rect(cornerRadius: 9, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(style.edge, lineWidth: 1)
+                                }
+                        } else {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(style.edge)
 
-                        Image(systemName: music.isPlaying ? "waveform" : "music.note")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(style.foreground)
+                            Image(systemName: music.isPlaying ? music.activeSourceSymbol : "music.note")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(style.foreground)
+                        }
                     }
+                    .frame(width: 40, height: 40)
                 }
-                .frame(width: 40, height: 40)
+                .buttonStyle(.plain)
+                .help(music.activeSourceBundleID != nil ? "Switch to \(music.activeSourceLabel)" : music.activeSourceLabel)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(music.trackTitle)
@@ -67,10 +85,15 @@ public struct MusicTabView: View {
                         .foregroundStyle(style.foreground)
                         .lineLimit(1)
 
-                    Text(music.trackArtist)
-                        .font(.system(size: 10))
-                        .foregroundStyle(style.foregroundMuted)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Image(systemName: music.activeSourceSymbol)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(style.foregroundMuted)
+                        Text(subtitleLine)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(style.foregroundMuted)
+                            .lineLimit(1)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -85,6 +108,12 @@ public struct MusicTabView: View {
                                     Image(systemName: "checkmark")
                                 }
                             }
+                        }
+                    }
+                    if music.activeSourceBundleID != nil {
+                        Divider()
+                        Button("Open \(music.activeSourceLabel)") {
+                            music.activateSourceApp()
                         }
                     }
                     Divider()
@@ -103,41 +132,55 @@ public struct MusicTabView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 20)
+                .accessibilityLabel("Music Options")
             }
 
             Spacer(minLength: 0)
 
-            // Middle: Scrubber + Timestamps
+            // Middle: Scrubber + Timestamps (or Live Source bar for browser streams without JS timing)
             VStack(spacing: 3) {
-                GeometryReader { barGeo in
-                    let progress = music.duration > 0 ? min(1, max(0, music.currentTime / music.duration)) : 0
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(style.edge)
-                            .frame(height: 3)
+                if music.hasDurationInfo && music.duration > 0 {
+                    GeometryReader { barGeo in
+                        let progress = min(1, max(0, music.currentTime / music.duration))
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(style.edge)
+                                .frame(height: 3)
 
-                        Capsule()
-                            .fill(style.chip)
-                            .frame(width: max(3, barGeo.size.width * progress), height: 3)
+                            Capsule()
+                                .fill(style.chip)
+                                .frame(width: max(3, barGeo.size.width * progress), height: 3)
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onEnded { value in
+                                    let ratio = max(0, min(1, value.location.x / max(1, barGeo.size.width)))
+                                    music.seek(to: ratio * music.duration)
+                                }
+                        )
                     }
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onEnded { value in
-                                let ratio = max(0, min(1, value.location.x / max(1, barGeo.size.width)))
-                                music.seek(to: ratio * music.duration)
-                            }
-                    )
-                }
-                .frame(height: 4)
+                    .frame(height: 4)
 
-                HStack {
-                    Text(formatTime(music.currentTime))
-                    Spacer()
-                    Text("-\(formatTime(max(0, music.duration - music.currentTime)))")
+                    HStack {
+                        Text(formatTime(music.currentTime))
+                        Spacer()
+                        Text("-\(formatTime(max(0, music.duration - music.currentTime)))")
+                    }
+                    .font(.system(size: 9, weight: .regular, design: .monospaced))
+                    .foregroundStyle(style.foregroundMuted)
+                } else {
+                    HStack(spacing: 6) {
+                        MusicWaveformBarsView(isAnimating: music.isPlaying)
+                            .scaleEffect(0.78, anchor: .leading)
+                        Text(music.isPlaying ? "Playing in \(music.activeSourceLabel)" : "Paused · \(music.activeSourceLabel)")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(style.foregroundMuted)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(height: 16)
                 }
-                .font(.system(size: 9, weight: .regular, design: .monospaced))
-                .foregroundStyle(style.foregroundMuted)
             }
 
             Spacer(minLength: 0)
@@ -153,6 +196,7 @@ public struct MusicTabView: View {
                             .foregroundStyle(style.foreground)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Previous Track")
 
                     Button {
                         music.togglePlayPause()
@@ -161,9 +205,10 @@ public struct MusicTabView: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(style.onChip)
                             .frame(width: 26, height: 26)
-                            .background(Circle().fill(style.chip))
+                            .background(style.chip, in: .circle)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(music.isPlaying ? "Pause" : "Play")
 
                     Button {
                         music.nextTrack()
@@ -173,6 +218,7 @@ public struct MusicTabView: View {
                             .foregroundStyle(style.foreground)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Next Track")
                 }
 
                 Spacer(minLength: 4)
@@ -210,12 +256,33 @@ public struct MusicTabView: View {
                         .foregroundStyle(style.foregroundMuted)
                 }
             } else if music.lyrics.isEmpty {
-                Text(music.onlineLyricsEnabled ? "No lyrics available" : "Online lyrics are off in Settings")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(style.foregroundMuted)
+                let isPrivateLocalSource = music.activeSourceLabel == "Local Audio" || music.activeSourceLabel == "Focus Synth"
+                VStack(spacing: 6) {
+                    Text(
+                        isPrivateLocalSource
+                            ? "Offline audio — lyrics kept private"
+                            : (music.onlineLyricsEnabled ? "No lyrics available" : "Online lyrics are off")
+                    )
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(style.foregroundMuted)
+                        .multilineTextAlignment(.center)
+                    if !isPrivateLocalSource && !music.onlineLyricsEnabled {
+                        Button {
+                            SettingsWindowController.shared.show(section: .privacy)
+                        } label: {
+                            Text("Enable in Settings")
+                                .font(NotchFont.pixel(9.5, weight: 700))
+                                .foregroundStyle(NotchCardStyle.cream.foreground)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(NotchCardStyle.cream.surface))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             } else {
                 ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: false) {
+                    ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 7) {
                             Spacer().frame(height: 18)
 
@@ -224,23 +291,25 @@ public struct MusicTabView: View {
                                 let distance = abs(line.id - music.currentLyricIndex)
                                 let lineOpacity: Double = isCurrent ? 1.0 : (distance == 1 ? 0.50 : (distance == 2 ? 0.30 : 0.18))
 
-                                Text(line.text)
-                                    .font(.system(size: isCurrent ? 11.5 : 10.5, weight: isCurrent ? .semibold : .medium))
-                                    .foregroundStyle(style.foreground.opacity(lineOpacity))
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .scaleEffect(isCurrent ? 1.0 : 0.96, anchor: .leading)
-                                    .id(line.id)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        music.seek(to: line.time)
-                                    }
-                                    .animation(.spring(response: 0.3, dampingFraction: 0.85), value: music.currentLyricIndex)
+                                Button {
+                                    music.seek(to: line.time)
+                                } label: {
+                                    Text(line.text)
+                                        .font(.system(size: isCurrent ? 11.5 : 10.5, weight: isCurrent ? .semibold : .medium))
+                                        .foregroundStyle(style.foreground.opacity(lineOpacity))
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .scaleEffect(isCurrent ? 1.0 : 0.96, anchor: .leading)
+                                }
+                                .buttonStyle(.plain)
+                                .id(line.id)
+                                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: music.currentLyricIndex)
                             }
 
                             Spacer().frame(height: 24)
                         }
                     }
+                    .scrollIndicators(.hidden)
                     .onAppear {
                         proxy.scrollTo(music.currentLyricIndex, anchor: .center)
                     }
