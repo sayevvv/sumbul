@@ -20,6 +20,14 @@ let package = Package(
             swiftSettings: [
                 .swiftLanguageMode(.v5)
             ]
+        ),
+        .testTarget(
+            name: "MyNotchTests",
+            dependencies: ["MyNotch"],
+            path: "Tests/MyNotchTests",
+            swiftSettings: [
+                .swiftLanguageMode(.v5)
+            ]
         )
     ]
 )
